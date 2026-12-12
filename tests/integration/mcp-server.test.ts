@@ -1,0 +1,129 @@
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { afterEach, describe, expect, it } from 'vitest';
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close();
+        reject(new Error('Failed to get free port'));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+describe('Live MCP Server over stdio', () => {
+  const tempDirs: string[] = [];
+  const clients: Client[] = [];
+
+  afterEach(async () => {
+    while (clients.length > 0) {
+      await clients.pop()?.close();
+    }
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('initializes, discovers all 13 tools, executes memory tools, and returns structured browser errors', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-mcp-test-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'mcp-test.sqlite');
+    const port = await getFreePort();
+
+    const serverEntry = path.resolve(process.cwd(), 'apps/mcp-server/dist/index.js');
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [serverEntry],
+      env: {
+        ...process.env,
+        WEBBRIDGE_DB_PATH: dbPath,
+        WEBBRIDGE_BRIDGE_PORT: String(port),
+        WEBBRIDGE_BRIDGE_TOKEN: 'mcp-test-token-123456',
+      },
+      stderr: 'pipe',
+    });
+
+    const client = new Client({ name: 'webbridge-test-client', version: '0.1.0' });
+    clients.push(client);
+
+    await client.connect(transport);
+
+    const { tools } = await client.listTools();
+    const names = tools.map((t) => t.name).sort();
+    expect(names).toEqual([
+      'browser_click',
+      'browser_get_page',
+      'browser_get_tabs',
+      'browser_navigate',
+      'browser_new_tab',
+      'browser_new_window',
+      'browser_screenshot',
+      'browser_type',
+      'get_relevant_context',
+      'get_style_examples',
+      'get_user_profile',
+      'save_user_feedback',
+      'update_memory',
+    ]);
+
+    // Save feedback -> stages pending memory -> approve -> retrieve via MCP
+    const saveRes = await client.callTool({
+      name: 'save_user_feedback',
+      arguments: {
+        taskCategory: 'email',
+        originalContent: 'Dear Sir/Madam, I hope this finds you well.',
+        revisedContent: 'Hi Sam, here are the API benchmark numbers.',
+        extractedPreference: {
+          category: 'writing_preference',
+          content: 'Skip formal filler; start emails directly with the point.',
+        },
+      },
+    });
+    expect(saveRes.isError).toBeFalsy();
+    const savedPayload = JSON.parse((saveRes.content[0] as { text: string }).text) as {
+      pendingMemory: { id: string; approvalStatus: string };
+    };
+    expect(savedPayload.pendingMemory.approvalStatus).toBe('pending');
+
+    await client.callTool({
+      name: 'update_memory',
+      arguments: {
+        id: savedPayload.pendingMemory.id,
+        approvalStatus: 'approved',
+      },
+    });
+
+    const ctxRes = await client.callTool({
+      name: 'get_relevant_context',
+      arguments: { categories: ['writing_preference'] },
+    });
+    const ctxPayload = JSON.parse((ctxRes.content[0] as { text: string }).text) as {
+      memories: Array<{ id: string; content: string }>;
+    };
+    expect(ctxPayload.memories).toHaveLength(1);
+    expect(ctxPayload.memories[0]?.id).toBe(savedPayload.pendingMemory.id);
+
+    // Browser tool without extension connected returns structured TRANSPORT_DISCONNECTED
+    const browserRes = await client.callTool({
+      name: 'browser_get_tabs',
+      arguments: {},
+    });
+    expect(browserRes.isError).toBe(true);
+    const errPayload = JSON.parse((browserRes.content[0] as { text: string }).text) as {
+      code: string;
+    };
+    expect(errPayload.code).toBe('TRANSPORT_DISCONNECTED');
+  }, 20_000);
+});

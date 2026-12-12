@@ -1,0 +1,64 @@
+export interface TabInfo {
+  id: number;
+  windowId: number;
+  title: string;
+  url: string;
+  active: boolean;
+  index: number;
+}
+
+export interface WindowInfo {
+  id: number;
+  focused: boolean;
+  type: 'normal' | 'popup' | 'panel' | 'app' | 'devtools';
+  tabCount: number;
+}
+
+export interface SemanticElement {
+  elementId: string;
+  tag: string;
+  role?: string;
+  text?: string;
+  label?: string;
+  type?: string;
+  selector: string;
+  disabled?: boolean;
+}
+
+export interface PageContent {
+  tabId: number;
+  url: string;
+  title: string;
+  text: string;
+  html?: string;
+  elements?: SemanticElement[];
+  extractedAt: string;
+}
+
+export interface ScreenshotResult {
+  tabId: number;
+  mimeType: 'image/png' | 'image/jpeg';
+  dataBase64: string;
+  capturedAt: string;
+}
+
+export interface ClickResult {
+  tabId: number;
+  selector: string;
+  elementId?: string;
+  clicked: boolean;
+}
+
+export interface TypeResult {
+  tabId: number;
+  selector: string;
+  elementId?: string;
+  typed: boolean;
+  characterCount: number;
+}
+
+export interface NavigateResult {
+  tabId: number;
+  url: string;
+  title: string;
+}

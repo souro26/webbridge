@@ -1,0 +1,89 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { TransportBrowserController } from '@webbridge/browser-core';
+import { initializeDatabase, SqliteMemoryRepository } from '@webbridge/memory-core';
+import {
+  SaveUserFeedbackInputSchema,
+  UpdateMemoryInputSchema,
+  WebBridgeError,
+} from '@webbridge/shared';
+import type { ServerConfig } from '../config.js';
+import type { Logger } from '../logger.js';
+import { registerBrowserTools, registerMemoryTools } from '../tools/index.js';
+import { LocalhostWebSocketTransport } from '../transport/index.js';
+
+export interface WebBridgeRuntime {
+  stop(): Promise<void>;
+}
+
+export async function startWebBridgeServer(
+  config: ServerConfig,
+  logger: Logger,
+): Promise<WebBridgeRuntime> {
+  const dbHandle = initializeDatabase(config.dbPath);
+  const memoryRepository = new SqliteMemoryRepository(dbHandle.db);
+
+  const bridgeTransport = new LocalhostWebSocketTransport({
+    host: config.bridgeHost,
+    port: config.bridgePort,
+    authToken: config.bridgeAuthToken,
+    logger,
+  });
+
+  bridgeTransport.setClientRequestHandler(async (action, payload) => {
+    switch (action) {
+      case 'memory_overview':
+        return memoryRepository.getMemoryOverview();
+      case 'memory_save_feedback': {
+        const parsed = SaveUserFeedbackInputSchema.safeParse(payload);
+        if (!parsed.success) {
+          throw new WebBridgeError('VALIDATION_ERROR', 'Invalid feedback payload');
+        }
+        return memoryRepository.saveUserFeedback(parsed.data);
+      }
+      case 'memory_update': {
+        const parsed = UpdateMemoryInputSchema.safeParse(payload);
+        if (!parsed.success) {
+          throw new WebBridgeError('VALIDATION_ERROR', 'Invalid memory update payload');
+        }
+        return { memory: await memoryRepository.updateMemory(parsed.data) };
+      }
+      case 'memory_delete': {
+        const id = typeof payload.id === 'string' ? payload.id : '';
+        if (!id) {
+          throw new WebBridgeError('VALIDATION_ERROR', 'Memory id is required');
+        }
+        await memoryRepository.deleteMemory(id);
+        return { deleted: true, id };
+      }
+    }
+  });
+
+  await bridgeTransport.start();
+
+  const browserController = new TransportBrowserController(
+    bridgeTransport,
+    config.requestTimeoutMs,
+  );
+
+  const mcpServer = new McpServer({
+    name: 'webbridge',
+    version: '0.1.0',
+  });
+
+  registerBrowserTools(mcpServer, browserController);
+  registerMemoryTools(mcpServer, memoryRepository);
+
+  const stdioTransport = new StdioServerTransport();
+  await mcpServer.connect(stdioTransport);
+  logger.info('WebBridge MCP server connected via stdio');
+
+  return {
+    async stop() {
+      await mcpServer.close();
+      await bridgeTransport.stop();
+      dbHandle.close();
+      logger.info('WebBridge MCP server stopped');
+    },
+  };
+}

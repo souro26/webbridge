@@ -1,0 +1,43 @@
+import { integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+
+export const userProfile = sqliteTable('user_profile', {
+  id: text('id').primaryKey(),
+  displayName: text('display_name'),
+  writingStyle: text('writing_style'),
+  tone: text('tone'),
+  formattingPreferences: text('formatting_preferences'),
+  generalPreferencesJson: text('general_preferences_json'),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const memories = sqliteTable('memories', {
+  id: text('id').primaryKey(),
+  category: text('category').notNull(),
+  content: text('content').notNull(),
+  confidence: real('confidence').notNull().default(0.5),
+  source: text('source').notNull(),
+  approvalStatus: text('approval_status').notNull().default('pending'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const examples = sqliteTable('examples', {
+  id: text('id').primaryKey(),
+  taskCategory: text('task_category').notNull(),
+  originalContent: text('original_content').notNull(),
+  revisedContent: text('revised_content').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+export const memoryEvents = sqliteTable('memory_events', {
+  id: text('id').primaryKey(),
+  eventType: text('event_type').notNull(),
+  memoryId: text('memory_id').references(() => memories.id, { onDelete: 'set null' }),
+  metadataJson: text('metadata_json'),
+  createdAt: text('created_at').notNull(),
+});
+
+export const schemaVersion = sqliteTable('schema_version', {
+  version: integer('version').primaryKey(),
+  appliedAt: text('applied_at').notNull(),
+});

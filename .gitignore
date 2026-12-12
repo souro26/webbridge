@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.env
+.env.local
+.env.*.local
+coverage/
+playwright-report/
+test-results/
+.DS_Store
+Thumbs.db

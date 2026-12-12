@@ -1,0 +1,140 @@
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { BrowserController } from '@webbridge/browser-core';
+import {
+  BrowserClickInputSchema,
+  BrowserGetPageInputSchema,
+  BrowserGetTabsInputSchema,
+  BrowserNavigateInputSchema,
+  BrowserNewTabInputSchema,
+  BrowserNewWindowInputSchema,
+  BrowserScreenshotInputSchema,
+  BrowserTypeInputSchema,
+  WebBridgeError,
+} from '@webbridge/shared';
+
+function formatToolSuccess(data: unknown) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+  };
+}
+
+function formatToolError(err: unknown) {
+  const structured =
+    err instanceof WebBridgeError
+      ? err.toJSON()
+      : {
+          code: 'INTERNAL_ERROR' as const,
+          message: err instanceof Error ? err.message : 'Unknown error',
+        };
+
+  return {
+    isError: true,
+    content: [{ type: 'text' as const, text: JSON.stringify(structured, null, 2) }],
+  };
+}
+
+export function registerBrowserTools(server: McpServer, controller: BrowserController): void {
+  server.tool(
+    'browser_get_tabs',
+    'List open browser tabs, optionally filtered by windowId',
+    BrowserGetTabsInputSchema.shape,
+    async (args) => {
+      try {
+        return formatToolSuccess(await controller.getTabs(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'browser_new_tab',
+    'Open a new tab in the connected Chrome browser',
+    BrowserNewTabInputSchema.shape,
+    async (args) => {
+      try {
+        return formatToolSuccess(await controller.newTab(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'browser_new_window',
+    'Open a new window in the connected Chrome browser',
+    BrowserNewWindowInputSchema.shape,
+    async (args) => {
+      try {
+        return formatToolSuccess(await controller.newWindow(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'browser_navigate',
+    'Navigate an existing tab (or the active tab) to a URL',
+    BrowserNavigateInputSchema.shape,
+    async (args) => {
+      try {
+        return formatToolSuccess(await controller.navigate(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'browser_get_page',
+    'Extract structured text content and metadata from a browser tab',
+    BrowserGetPageInputSchema.shape,
+    async (args) => {
+      try {
+        return formatToolSuccess(await controller.getPage(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'browser_click',
+    'Click an element matching a CSS selector in a browser tab',
+    BrowserClickInputSchema.shape,
+    async (args) => {
+      try {
+        return formatToolSuccess(await controller.click(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'browser_type',
+    'Type text into an input or editable element matching a CSS selector',
+    BrowserTypeInputSchema.shape,
+    async (args) => {
+      try {
+        return formatToolSuccess(await controller.type(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'browser_screenshot',
+    'Capture a screenshot of a browser tab',
+    BrowserScreenshotInputSchema.shape,
+    async (args) => {
+      try {
+        return formatToolSuccess(await controller.screenshot(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+}

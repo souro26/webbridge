@@ -1,0 +1,289 @@
+import { useCallback, useEffect, useState } from 'react';
+import type { MemoryEntry, StyleExample, UserProfile } from '@webbridge/shared';
+
+interface BridgeStatus {
+  connected: boolean;
+  authenticated: boolean;
+  missingToken: boolean;
+  port: number;
+}
+
+interface MemoryOverview {
+  profile: UserProfile | null;
+  approvedMemories: MemoryEntry[];
+  pendingMemories: MemoryEntry[];
+  examples: StyleExample[];
+}
+
+function sendMemoryRequest<T>(
+  action: 'memory_overview' | 'memory_save_feedback' | 'memory_update' | 'memory_delete',
+  payload: Record<string, unknown> = {},
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(
+      { type: 'bridge_memory_request', action, payload },
+      (reply?: { ok: boolean; payload?: T; error?: { message: string } }) => {
+        if (!reply?.ok) {
+          reject(new Error(reply?.error?.message ?? 'Bridge request failed'));
+          return;
+        }
+        resolve(reply.payload as T);
+      },
+    );
+  });
+}
+
+export function App() {
+  const [status, setStatus] = useState<BridgeStatus>({
+    connected: false,
+    authenticated: false,
+    missingToken: true,
+    port: 37412,
+  });
+  const [overview, setOverview] = useState<MemoryOverview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingText, setEditingText] = useState('');
+
+  const [taskCategory, setTaskCategory] = useState('cover_letter');
+  const [originalContent, setOriginalContent] = useState('');
+  const [revisedContent, setRevisedContent] = useState('');
+
+  const loadAll = useCallback(async () => {
+    chrome.runtime.sendMessage({ type: 'get_bridge_status' }, async (reply?: BridgeStatus) => {
+      if (reply) setStatus(reply);
+      if (!reply?.authenticated) {
+        setOverview(null);
+        return;
+      }
+      try {
+        const data = await sendMemoryRequest<MemoryOverview>('memory_overview');
+        setOverview(data);
+        setError(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load memory');
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleUpdateStatus = async (id: string, approvalStatus: 'approved' | 'rejected') => {
+    try {
+      await sendMemoryRequest('memory_update', { id, approvalStatus });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Update failed');
+    }
+  };
+
+  const handleSaveEdit = async (id: string) => {
+    if (!editingText.trim()) return;
+    try {
+      await sendMemoryRequest('memory_update', { id, content: editingText.trim() });
+      setEditingId(null);
+      setEditingText('');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Edit failed');
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    try {
+      await sendMemoryRequest('memory_delete', { id });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed');
+    }
+  };
+
+  const handleSaveExample = async () => {
+    if (!originalContent.trim() || !revisedContent.trim()) return;
+    try {
+      await sendMemoryRequest('memory_save_feedback', {
+        taskCategory,
+        originalContent,
+        revisedContent,
+      });
+      setOriginalContent('');
+      setRevisedContent('');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save example');
+    }
+  };
+
+  const renderMemoryRow = (mem: MemoryEntry, isPending: boolean) => (
+    <li
+      key={mem.id}
+      style={{ border: '1px solid #ddd', borderRadius: 6, padding: 8, marginBottom: 8 }}
+    >
+      <div style={{ fontSize: 11, color: '#666', marginBottom: 4 }}>
+        {mem.category} · {mem.approvalStatus}
+      </div>
+      {editingId === mem.id ? (
+        <div style={{ display: 'grid', gap: 6 }}>
+          <textarea
+            rows={2}
+            value={editingText}
+            onChange={(e) => setEditingText(e.target.value)}
+            style={{ width: '100%' }}
+          />
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button type="button" onClick={() => void handleSaveEdit(mem.id)}>
+              Save
+            </button>
+            <button type="button" onClick={() => setEditingId(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <p style={{ margin: '0 0 8px', fontSize: 13 }}>{mem.content}</p>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {isPending && (
+              <>
+                <button type="button" onClick={() => void handleUpdateStatus(mem.id, 'approved')}>
+                  Approve
+                </button>
+                <button type="button" onClick={() => void handleUpdateStatus(mem.id, 'rejected')}>
+                  Reject
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setEditingId(mem.id);
+                setEditingText(mem.content);
+              }}
+            >
+              Edit
+            </button>
+            <button type="button" onClick={() => void handleDelete(mem.id)}>
+              Delete
+            </button>
+          </div>
+        </>
+      )}
+    </li>
+  );
+
+  return (
+    <main style={{ padding: 16, fontFamily: 'system-ui, sans-serif', fontSize: 13 }}>
+      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <h1 style={{ fontSize: 17, margin: 0 }}>WebBridge Memory</h1>
+        <button type="button" onClick={() => void loadAll()}>
+          Refresh
+        </button>
+      </header>
+
+      <section style={{ marginTop: 12, padding: 10, background: '#f6f6f6', borderRadius: 6 }}>
+        <div>
+          <strong>Browser Extension:</strong> Ready
+        </div>
+        <div>
+          <strong>MCP Bridge:</strong>{' '}
+          {status.missingToken
+            ? 'Missing Token (configure in popup)'
+            : status.authenticated
+              ? `Connected (127.0.0.1:${status.port})`
+              : 'Disconnected'}
+        </div>
+      </section>
+
+      {error && (
+        <p style={{ color: '#b00', marginTop: 10 }} role="alert">
+          {error}
+        </p>
+      )}
+
+      {overview && (
+        <>
+          <section style={{ marginTop: 14 }}>
+            <h2 style={{ fontSize: 14, margin: '0 0 6px' }}>Overview</h2>
+            <div style={{ fontSize: 12, color: '#444' }}>
+              Approved: <strong>{overview.approvedMemories.length}</strong> · Pending:{' '}
+              <strong>{overview.pendingMemories.length}</strong> · Examples:{' '}
+              <strong>{overview.examples.length}</strong>
+            </div>
+          </section>
+
+          <section style={{ marginTop: 14 }}>
+            <h2 style={{ fontSize: 14, margin: '0 0 6px' }}>Pending Preferences</h2>
+            {overview.pendingMemories.length === 0 ? (
+              <p style={{ color: '#666', margin: 0 }}>No pending preferences.</p>
+            ) : (
+              <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+                {overview.pendingMemories.map((m) => renderMemoryRow(m, true))}
+              </ul>
+            )}
+          </section>
+
+          <section style={{ marginTop: 14 }}>
+            <h2 style={{ fontSize: 14, margin: '0 0 6px' }}>Approved Preferences</h2>
+            {overview.approvedMemories.length === 0 ? (
+              <p style={{ color: '#666', margin: 0 }}>No approved preferences yet.</p>
+            ) : (
+              <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+                {overview.approvedMemories.map((m) => renderMemoryRow(m, false))}
+              </ul>
+            )}
+          </section>
+
+          <section style={{ marginTop: 14 }}>
+            <h2 style={{ fontSize: 14, margin: '0 0 6px' }}>Save Writing Example</h2>
+            <div style={{ display: 'grid', gap: 6 }}>
+              <input
+                type="text"
+                value={taskCategory}
+                onChange={(e) => setTaskCategory(e.target.value)}
+                placeholder="Task category (e.g. cover_letter)"
+              />
+              <textarea
+                rows={2}
+                value={originalContent}
+                onChange={(e) => setOriginalContent(e.target.value)}
+                placeholder="Original AI draft"
+              />
+              <textarea
+                rows={2}
+                value={revisedContent}
+                onChange={(e) => setRevisedContent(e.target.value)}
+                placeholder="Your revised version"
+              />
+              <button type="button" onClick={() => void handleSaveExample()}>
+                Save Example
+              </button>
+            </div>
+          </section>
+
+          <section style={{ marginTop: 14 }}>
+            <h2 style={{ fontSize: 14, margin: '0 0 6px' }}>Saved Examples</h2>
+            {overview.examples.length === 0 ? (
+              <p style={{ color: '#666', margin: 0 }}>No saved examples yet.</p>
+            ) : (
+              <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
+                {overview.examples.map((ex) => (
+                  <li
+                    key={ex.id}
+                    style={{ border: '1px solid #eee', borderRadius: 6, padding: 8, marginBottom: 6 }}
+                  >
+                    <div style={{ fontSize: 11, color: '#666' }}>{ex.taskCategory}</div>
+                    <div style={{ fontSize: 12, marginTop: 4 }}>
+                      <strong>Revised:</strong> {ex.revisedContent}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </>
+      )}
+    </main>
+  );
+}
