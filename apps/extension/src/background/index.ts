@@ -9,25 +9,32 @@ import {
   BrowserScreenshotInputSchema,
   BrowserTypeInputSchema,
   ClientMemoryActionSchema,
+  type BridgeConnectionState,
   type BridgeRequestMessage,
   type BridgeResponseMessage,
+  type BridgeServerInfo,
+  type BridgeStatus,
   type ClientMemoryAction,
   type ClientResponseMessage,
   type ErrorCode,
   type TabInfo,
   type WindowInfo,
 } from '@webbridge/shared';
+import { calculateBackoffMs } from './connectionState';
 
 const DEFAULT_PORT = 37412;
-const RECONNECT_BASE_MS = 2_000;
-const RECONNECT_MAX_MS = 30_000;
 const NAVIGATION_WAIT_MS = 10_000;
+const KEEPALIVE_ALARM_NAME = 'webbridge_bridge_keepalive';
 
 let socket: WebSocket | null = null;
-let authenticated = false;
-let missingToken = false;
+let connectionState: BridgeConnectionState = 'not_configured';
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let nextRetryInMs: number | undefined;
+let lastError: string | undefined;
+let serverInfo: BridgeServerInfo | undefined;
+let currentPort = DEFAULT_PORT;
+let hasToken = false;
 
 const pendingClientRequests = new Map<
   string,
@@ -548,12 +555,64 @@ async function handleBridgeRequest(ws: WebSocket, req: BridgeRequestMessage): Pr
   }
 }
 
+function buildBridgeStatus(): BridgeStatus {
+  const connected = socket !== null && socket.readyState === WebSocket.OPEN;
+  const authenticated = connectionState === 'connected';
+  return {
+    state: connectionState,
+    connected,
+    authenticated,
+    missingToken: !hasToken,
+    port: currentPort,
+    reconnectAttempt,
+    ...(nextRetryInMs !== undefined ? { nextRetryInMs } : {}),
+    ...(lastError ? { lastError } : {}),
+    ...(serverInfo ? { serverInfo } : {}),
+  };
+}
+
+function broadcastStatus(): void {
+  chrome.runtime.sendMessage({ type: 'bridge_status_changed', status: buildBridgeStatus() }).catch(() => {
+    // Popup or sidepanel may not be open; ignore.
+  });
+}
+
+function setConnectionState(
+  next: BridgeConnectionState,
+  options?: { error?: string; retryInMs?: number },
+): void {
+  connectionState = next;
+  lastError = options?.error;
+  nextRetryInMs = options?.retryInMs;
+  broadcastStatus();
+}
+
+function clearReconnectTimer(): void {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
 function scheduleReconnect(): void {
-  if (reconnectTimer !== null || missingToken) return;
-  const delay = Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempt, RECONNECT_MAX_MS);
+  if (
+    reconnectTimer !== null ||
+    connectionState === 'not_configured' ||
+    connectionState === 'authentication_failed'
+  ) {
+    return;
+  }
+
+  const delay = calculateBackoffMs(reconnectAttempt);
   reconnectAttempt += 1;
+  setConnectionState(connectionState === 'connected' ? 'reconnecting' : 'server_unavailable', {
+    error: lastError,
+    retryInMs: delay,
+  });
+
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    nextRetryInMs = undefined;
     void connectBridge();
   }, delay);
 }
@@ -564,19 +623,23 @@ async function connectBridge(): Promise<void> {
   }
 
   const { port, token } = await getSettings();
+  currentPort = port;
+  hasToken = token !== null;
+
   if (!token) {
-    missingToken = true;
-    authenticated = false;
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    setConnectionState('not_configured');
     return;
   }
 
-  missingToken = false;
+  setConnectionState(reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
+
   const ws = new WebSocket(`ws://127.0.0.1:${port}`);
   socket = ws;
-  authenticated = false;
 
   ws.addEventListener('open', () => {
-    reconnectAttempt = 0;
+    setConnectionState('authenticating');
     ws.send(
       JSON.stringify({
         type: 'auth_hello',
@@ -601,8 +664,11 @@ async function connectBridge(): Promise<void> {
 
     const msg = parsed.data;
     if (msg.type === 'auth_ack') {
-      authenticated = msg.authenticated;
-      if (authenticated) {
+      if (msg.authenticated) {
+        reconnectAttempt = 0;
+        serverInfo = msg.serverInfo;
+        setConnectionState('connected');
+        chrome.alarms?.create(KEEPALIVE_ALARM_NAME, { periodInMinutes: 0.5 });
         ws.send(
           JSON.stringify({
             type: 'event',
@@ -611,6 +677,12 @@ async function connectBridge(): Promise<void> {
             timestamp: new Date().toISOString(),
           }),
         );
+      } else {
+        clearReconnectTimer();
+        setConnectionState('authentication_failed', {
+          error: msg.error?.message ?? 'Bridge authentication failed',
+        });
+        ws.close();
       }
       return;
     }
@@ -624,20 +696,31 @@ async function connectBridge(): Promise<void> {
       return;
     }
 
-    if (msg.type === 'request' && authenticated) {
+    if (msg.type === 'request' && connectionState === 'connected') {
       void handleBridgeRequest(ws, msg);
     }
   });
 
   ws.addEventListener('close', () => {
+    const wasConnected = connectionState === 'connected';
     if (socket === ws) {
       socket = null;
-      authenticated = false;
     }
     for (const [id, pending] of pendingClientRequests.entries()) {
       clearTimeout(pending.timer);
       pending.reject(new Error('Bridge disconnected'));
       pendingClientRequests.delete(id);
+    }
+
+    if (connectionState === 'authentication_failed' || connectionState === 'not_configured') {
+      return;
+    }
+
+    if (wasConnected) {
+      lastError = 'Local MCP server disconnected. Attempting to reconnect...';
+      setConnectionState('reconnecting', { error: lastError });
+    } else {
+      lastError = `Unable to reach local MCP server on 127.0.0.1:${currentPort}`;
     }
     scheduleReconnect();
   });
@@ -651,7 +734,7 @@ async function forwardClientRequest(
   action: ClientMemoryAction,
   payload: Record<string, unknown>,
 ): Promise<ClientResponseMessage> {
-  if (!socket || socket.readyState !== WebSocket.OPEN || !authenticated) {
+  if (!socket || socket.readyState !== WebSocket.OPEN || connectionState !== 'connected') {
     throw new Error('Bridge is not connected and authenticated');
   }
 
@@ -684,15 +767,26 @@ chrome.runtime.onStartup.addListener(() => {
   void connectBridge();
 });
 
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (
+    alarm.name === KEEPALIVE_ALARM_NAME &&
+    connectionState !== 'connected' &&
+    connectionState !== 'not_configured' &&
+    connectionState !== 'authentication_failed'
+  ) {
+    void connectBridge();
+  }
+});
+
 chrome.runtime.onMessage.addListener((message, _sender, sendReply) => {
   if (message?.type === 'get_bridge_status') {
     void getSettings().then((settings) => {
-      sendReply({
-        connected: socket !== null && socket.readyState === WebSocket.OPEN,
-        authenticated,
-        missingToken: !settings.token,
-        port: settings.port,
-      });
+      currentPort = settings.port;
+      hasToken = settings.token !== null;
+      if (!hasToken && connectionState !== 'not_configured') {
+        connectionState = 'not_configured';
+      }
+      sendReply(buildBridgeStatus());
     });
     return true;
   }
@@ -701,12 +795,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendReply) => {
     const port = typeof message.port === 'number' ? message.port : DEFAULT_PORT;
     const token = typeof message.token === 'string' ? message.token.trim() : '';
     void chrome.storage.local.set({ bridgePort: port, bridgeToken: token }).then(() => {
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+      clearReconnectTimer();
       reconnectAttempt = 0;
+      lastError = undefined;
+      if (connectionState === 'authentication_failed') {
+        connectionState = 'connecting';
+      }
       socket?.close();
+      socket = null;
       void connectBridge();
       sendReply({ ok: true });
     });
@@ -714,12 +810,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendReply) => {
   }
 
   if (message?.type === 'reconnect_bridge') {
-    if (reconnectTimer !== null) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
+    clearReconnectTimer();
     reconnectAttempt = 0;
+    lastError = undefined;
+    if (connectionState === 'authentication_failed') {
+      connectionState = 'connecting';
+    }
     socket?.close();
+    socket = null;
     void connectBridge();
     sendReply({ reconnecting: true });
     return true;

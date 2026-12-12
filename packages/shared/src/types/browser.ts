@@ -1,3 +1,30 @@
+export type BridgeConnectionState =
+  | 'not_configured'
+  | 'server_unavailable'
+  | 'connecting'
+  | 'authenticating'
+  | 'connected'
+  | 'authentication_failed'
+  | 'reconnecting';
+
+export interface BridgeServerInfo {
+  serverEntryPath?: string;
+  tokenFilePath?: string;
+  dbPath?: string;
+}
+
+export interface BridgeStatus {
+  state: BridgeConnectionState;
+  connected: boolean;
+  authenticated: boolean;
+  missingToken: boolean;
+  port: number;
+  reconnectAttempt: number;
+  nextRetryInMs?: number;
+  lastError?: string;
+  serverInfo?: BridgeServerInfo;
+}
+
 export interface TabInfo {
   id: number;
   windowId: number;

@@ -11,6 +11,7 @@ import {
   type BridgeAction,
   type BridgeRequestMessage,
   type BridgeResponseMessage,
+  type BridgeServerInfo,
   type ClientMemoryAction,
 } from '@webbridge/shared';
 import type { Logger } from '../logger.js';
@@ -30,6 +31,7 @@ export interface LocalhostWebSocketTransportOptions {
   authToken: string;
   logger: Logger;
   authTimeoutMs?: number;
+  serverInfo?: BridgeServerInfo;
 }
 
 export type ClientRequestHandler = (
@@ -105,7 +107,17 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
         resolve();
       });
 
-      wss.once('error', (err) => {
+      wss.once('error', (err: NodeJS.ErrnoException) => {
+        if (err.code === 'EADDRINUSE') {
+          reject(
+            new WebBridgeError(
+              'TRANSPORT_ERROR',
+              `Bridge port 127.0.0.1:${this.options.port} is already in use by another WebBridge MCP server instance. Stop the other instance or set WEBBRIDGE_BRIDGE_PORT.`,
+              { details: { code: 'EADDRINUSE', host: '127.0.0.1', port: this.options.port }, cause: err },
+            ),
+          );
+          return;
+        }
         reject(err);
       });
 
@@ -303,6 +315,7 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
             type: 'auth_ack',
             requestId: msg.requestId,
             authenticated: true,
+            ...(this.options.serverInfo ? { serverInfo: this.options.serverInfo } : {}),
             timestamp: new Date().toISOString(),
           }),
         );

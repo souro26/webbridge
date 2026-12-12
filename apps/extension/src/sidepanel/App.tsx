@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { MemoryEntry, StyleExample, UserProfile } from '@webbridge/shared';
-
-interface BridgeStatus {
-  connected: boolean;
-  authenticated: boolean;
-  missingToken: boolean;
-  port: number;
-}
+import type { BridgeStatus, MemoryEntry, StyleExample, UserProfile } from '@webbridge/shared';
+import {
+  CONNECTION_STATE_COLORS,
+  CONNECTION_STATE_LABELS,
+  DEFAULT_BRIDGE_STATUS,
+  getConnectionGuidance,
+} from '../shared/bridgeStatus';
 
 interface MemoryOverview {
   profile: UserProfile | null;
@@ -34,12 +33,7 @@ function sendMemoryRequest<T>(
 }
 
 export function App() {
-  const [status, setStatus] = useState<BridgeStatus>({
-    connected: false,
-    authenticated: false,
-    missingToken: true,
-    port: 37412,
-  });
+  const [status, setStatus] = useState<BridgeStatus>(DEFAULT_BRIDGE_STATUS);
   const [overview, setOverview] = useState<MemoryOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -68,6 +62,18 @@ export function App() {
 
   useEffect(() => {
     void loadAll();
+    const listener = (message: { type?: string; status?: BridgeStatus }) => {
+      if (message?.type === 'bridge_status_changed' && message.status) {
+        setStatus(message.status);
+        if (message.status.authenticated) {
+          void loadAll();
+        } else {
+          setOverview(null);
+        }
+      }
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    return () => chrome.runtime.onMessage.removeListener(listener);
   }, [loadAll]);
 
   const handleUpdateStatus = async (id: string, approvalStatus: 'approved' | 'rejected') => {
@@ -188,12 +194,13 @@ export function App() {
         </div>
         <div>
           <strong>MCP Bridge:</strong>{' '}
-          {status.missingToken
-            ? 'Missing Token (configure in popup)'
-            : status.authenticated
-              ? `Connected (127.0.0.1:${status.port})`
-              : 'Disconnected'}
+          <span style={{ color: CONNECTION_STATE_COLORS[status.state], fontWeight: 600 }}>
+            {CONNECTION_STATE_LABELS[status.state]}
+          </span>
         </div>
+        <p style={{ margin: '6px 0 0', fontSize: 12, color: '#555' }}>
+          {getConnectionGuidance(status)}
+        </p>
       </section>
 
       {error && (

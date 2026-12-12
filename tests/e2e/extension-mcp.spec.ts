@@ -208,7 +208,9 @@ test('full Milestone 2 E2E: browser automation, DOM guards, screenshot, sidepane
 
     const sidepanelPage = await context.newPage();
     await sidepanelPage.goto(`chrome-extension://${extensionId}/sidepanel.html`);
-    await expect(sidepanelPage.getByText(`Connected (127.0.0.1:${bridgePort})`)).toBeVisible();
+    await expect(
+      sidepanelPage.getByText(`Authenticated with local MCP server on 127.0.0.1:${bridgePort}.`),
+    ).toBeVisible();
     await expect(
       sidepanelPage.getByText('Avoid generic motivational or filler language; lead with concrete specifics.'),
     ).toBeVisible();

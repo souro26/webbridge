@@ -1,10 +1,14 @@
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterEach, describe, expect, it } from 'vitest';
+
+const execFileAsync = promisify(execFile);
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -125,5 +129,42 @@ describe('Live MCP Server over stdio', () => {
       code: string;
     };
     expect(errPayload.code).toBe('TRANSPORT_DISCONNECTED');
+
+    // Second MCP server instance attempting to bind the same port exits cleanly with code 1
+    const secondExitCode = await new Promise<number | null>((resolve) => {
+      const child = spawn(process.execPath, [serverEntry], {
+        env: {
+          ...process.env,
+          WEBBRIDGE_DB_PATH: path.join(dir, 'second.sqlite'),
+          WEBBRIDGE_BRIDGE_PORT: String(port),
+          WEBBRIDGE_BRIDGE_TOKEN: 'mcp-test-token-123456',
+        },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      child.once('exit', (code) => resolve(code));
+    });
+    expect(secondExitCode).toBe(1);
   }, 20_000);
+
+  it('prints setup snippet and paths via --setup without exposing secret token', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-setup-test-'));
+    tempDirs.push(dir);
+    const serverEntry = path.resolve(process.cwd(), 'apps/mcp-server/dist/index.js');
+    const secretToken = 'super-secret-do-not-print-token-123456';
+
+    const { stdout } = await execFileAsync(process.execPath, [serverEntry, '--setup'], {
+      env: {
+        ...process.env,
+        WEBBRIDGE_DB_PATH: path.join(dir, 'setup.sqlite'),
+        WEBBRIDGE_TOKEN_PATH: path.join(dir, 'bridge-token'),
+        WEBBRIDGE_BRIDGE_TOKEN: secretToken,
+        WEBBRIDGE_BRIDGE_PORT: '38111',
+      },
+    });
+
+    expect(stdout).toContain('WebBridge Local MCP Setup');
+    expect(stdout).toContain('"mcpServers"');
+    expect(stdout).toContain('38111');
+    expect(stdout).not.toContain(secretToken);
+  });
 });

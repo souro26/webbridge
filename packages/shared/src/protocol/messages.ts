@@ -49,6 +49,13 @@ export const AuthAckMessageSchema = z.object({
   requestId: z.string().uuid(),
   authenticated: z.boolean(),
   error: StructuredErrorSchema.optional(),
+  serverInfo: z
+    .object({
+      serverEntryPath: z.string().optional(),
+      tokenFilePath: z.string().optional(),
+      dbPath: z.string().optional(),
+    })
+    .optional(),
   timestamp: z.string().datetime(),
 });
 

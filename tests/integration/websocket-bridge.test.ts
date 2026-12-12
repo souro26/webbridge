@@ -292,6 +292,31 @@ describe('LocalhostWebSocketTransport & BrowserController integration', () => {
     expect(transport.isConnected()).toBe(false);
   });
 
+  it('fails with structured EADDRINUSE error when port is already occupied by another server', async () => {
+    const port = await getFreePort();
+    const first = new LocalhostWebSocketTransport({
+      host: '127.0.0.1',
+      port,
+      authToken: 'secret-token-123456',
+      logger: noopLogger,
+    });
+    transports.push(first);
+    await first.start();
+
+    const second = new LocalhostWebSocketTransport({
+      host: '127.0.0.1',
+      port,
+      authToken: 'secret-token-123456',
+      logger: noopLogger,
+    });
+    transports.push(second);
+
+    await expect(second.start()).rejects.toMatchObject({
+      code: 'TRANSPORT_ERROR',
+      details: { code: 'EADDRINUSE', port },
+    });
+  });
+
   it('correlates requestId/correlationId, handles timeouts, and supports reconnection', async () => {
     const port = await getFreePort();
     const transport = new LocalhostWebSocketTransport({

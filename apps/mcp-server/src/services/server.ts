@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { type BrowserController, TransportBrowserController } from '@webbridge/browser-core';
@@ -45,6 +47,29 @@ export function createWebBridgeMcpServer(deps: WebBridgeMcpDeps): McpServer {
   return mcpServer;
 }
 
+export function resolveServerEntryPath(): string {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  // From src/services/server.ts or dist/services/server.js -> ../index.js
+  return path.resolve(currentDir, '../index.js');
+}
+
+export function formatMcpClientConfigSnippet(serverEntryPath: string, bridgePort: number): string {
+  const normalizedPath = serverEntryPath.replace(/\\/g, '/');
+  return JSON.stringify(
+    {
+      mcpServers: {
+        webbridge: {
+          command: 'node',
+          args: [normalizedPath],
+          ...(bridgePort !== 37412 ? { env: { WEBBRIDGE_BRIDGE_PORT: String(bridgePort) } } : {}),
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
 export async function startWebBridgeServer(
   config: ServerConfig,
   logger: Logger,
@@ -57,6 +82,11 @@ export async function startWebBridgeServer(
     port: config.bridgePort,
     authToken: config.bridgeAuthToken,
     logger,
+    serverInfo: {
+      serverEntryPath: resolveServerEntryPath(),
+      tokenFilePath: config.tokenFilePath,
+      dbPath: config.dbPath,
+    },
   });
 
   bridgeTransport.setClientRequestHandler(async (action, payload) => {
