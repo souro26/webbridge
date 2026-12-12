@@ -79,15 +79,113 @@ Both transports call `createWebBridgeMcpServer(deps)`:
 - **Lifecycle:** Single `McpServer` connected to `StdioServerTransport`. Process exits on `SIGINT`/`SIGTERM` or `stdin` EOF.
 - **Logging:** Strictly `stderr` JSON lines (`apps/mcp-server/src/logger.ts`); `stdout` reserved for JSON-RPC.
 
-### B. Remote `StreamableHTTPServerTransport` (at Gateway) + `TunnelServerTransport` (at Companion)
-Available in `@modelcontextprotocol/sdk/server/streamableHttp.js` (`StreamableHTTPServerTransport`) and `webStandardStreamableHttp.js` (`WebStandardStreamableHTTPServerTransport`).
+### B. Remote `StreamableHTTPServerTransport` (Gateway) ↔ `TunnelServerTransport` (Companion)
+Verified against `@modelcontextprotocol/sdk` (`1.32.2`):
+- `StreamableHTTPServerTransport` (`@modelcontextprotocol/sdk/server/streamableHttp.js`) implements the SDK `Transport` interface (`start`, `send`, `close`, `onmessage`, `onerror`, `onclose`) and exposes `handleRequest(req, res, parsedBody)`, `sessionId`, `closeSSEStream(requestId)`, and `closeStandaloneSSEStream()`.
+- `StreamableHTTPServerTransport` is **not** a generic reverse proxy. Under **Option A**, there is **no `McpServer` on the Gateway**. Instead, the Gateway wires `StreamableHTTPServerTransport` directly to a `GatewaySessionBridge`, which forwards discrete JSON-RPC envelopes over the outbound WSS tunnel to a per-session `TunnelServerTransport` on the Local Companion, where `mcpServer.connect(tunnelTransport)` runs.
 
-- **Use case:** Cloud-hosted AI clients connecting to the HTTPS MCP Gateway (see [REMOTE_ARCHITECTURE.md](file:///c:/Users/User/projects/webbrdige/docs/REMOTE_ARCHITECTURE.md)).
-- **Gateway Session Management (`StreamableHTTPServerTransport`):**
-  - Each `initialize` POST without an `mcp-session-id` header allocates a new `sessionId` (`crypto.randomUUID()`), instantiates a `StreamableHTTPServerTransport` at the Gateway stored in `Map<string, GatewaySession>`, and notifies the Local Companion over WSS to spawn a matching `McpServer` + `TunnelServerTransport` for that `sessionId`.
-  - Subsequent `POST`, `GET` (SSE notification stream), and `DELETE` requests look up the `StreamableHTTPServerTransport` by `mcp-session-id`, verify `(userId, deviceId)` ownership, and forward discrete JSON-RPC messages over WSS to the Companion.
-  - Responses and server-initiated notifications from the Companion are delivered via `transport.send(message, { relatedRequestId })` on the Gateway's `StreamableHTTPServerTransport`.
-  - Idle sessions expire after a configurable TTL (e.g., 30 minutes) and send a `session_close` control message to the Companion.
+#### Gateway-to-Companion Bridge Protocol (Proposed Wire Contract)
+
+```ts
+// Proposed WSS tunnel envelope between Gateway and Local Companion (not yet implemented)
+export type TunnelEnvelope =
+  | { type: 'session_open'; sessionId: string; userId: string; deviceId: string }
+  | { type: 'session_close'; sessionId: string; reason: 'client_delete' | 'ttl_expired' | 'gateway_shutdown' }
+  | {
+      type: 'mcp_jsonrpc';
+      sessionId: string;
+      message: JSONRPCMessage; // @modelcontextprotocol/sdk/types.js
+      relatedRequestId?: string | number; // Maps to TransportSendOptions.relatedRequestId
+    };
+```
+
+#### Concrete Bridge Wiring (Pseudocode)
+
+```ts
+// 1. Gateway Side: wires StreamableHTTPServerTransport <-> WSS Tunnel (no McpServer here)
+const httpTransport = new StreamableHTTPServerTransport({
+  sessionIdGenerator: () => randomUUID(),
+  onsessioninitialized: (sessionId) => {
+    sessions.set(sessionId, { httpTransport, userId, deviceId });
+    wssTunnel.send({ type: 'session_open', sessionId, userId, deviceId });
+  },
+});
+
+httpTransport.onmessage = (message, extra) => {
+  // Forward incoming client JSON-RPC request/notification to Companion
+  const relatedRequestId = 'id' in message ? message.id : undefined;
+  wssTunnel.send({
+    type: 'mcp_jsonrpc',
+    sessionId: httpTransport.sessionId!,
+    message,
+    relatedRequestId,
+  });
+};
+
+httpTransport.onclose = () => {
+  if (httpTransport.sessionId) {
+    wssTunnel.send({ type: 'session_close', sessionId: httpTransport.sessionId, reason: 'client_delete' });
+    sessions.delete(httpTransport.sessionId);
+  }
+};
+
+await httpTransport.start(); // Required because no McpServer.connect() is called on Gateway
+
+// When Companion sends { type: 'mcp_jsonrpc', sessionId, message, relatedRequestId } back:
+await session.httpTransport.send(message, { relatedRequestId });
+```
+
+```ts
+// 2. Companion Side: TunnelServerTransport implements MCP SDK Transport for McpServer
+export class TunnelServerTransport implements Transport {
+  onmessage?: <T extends JSONRPCMessage>(message: T, extra?: MessageExtraInfo) => void;
+  onerror?: (error: Error) => void;
+  onclose?: () => void;
+  sessionId?: string;
+
+  constructor(
+    public readonly sessionId: string,
+    private readonly sendToGateway: (envelope: TunnelEnvelope) => Promise<void>,
+  ) {}
+
+  async start(): Promise<void> {}
+
+  async send(message: JSONRPCMessage, options?: TransportSendOptions): Promise<void> {
+    await this.sendToGateway({
+      type: 'mcp_jsonrpc',
+      sessionId: this.sessionId,
+      message,
+      relatedRequestId: options?.relatedRequestId,
+    });
+  }
+
+  // Invoked by Companion's WSS tunnel receiver when Gateway forwards a message
+  deliverFromGateway(message: JSONRPCMessage): void {
+    this.onmessage?.(message);
+  }
+
+  async close(): Promise<void> {
+    this.onclose?.();
+  }
+}
+
+// On 'session_open':
+const tunnelTransport = new TunnelServerTransport(sessionId, (env) => wssClient.send(env));
+const mcpServer = createWebBridgeMcpServer(deps);
+await mcpServer.connect(tunnelTransport); // Calls tunnelTransport.start() internally
+```
+
+#### Lifecycle & Edge-Case Semantics
+
+| Lifecycle Event | Gateway Behavior | Companion Behavior |
+| --- | --- | --- |
+| **Initialization & Session Creation** | `POST /mcp` (`initialize`) triggers `onsessioninitialized(sessionId)`; Gateway sends `session_open` then `mcp_jsonrpc(initialize)` over WSS. | Creates `TunnelServerTransport` + `McpServer` via `createWebBridgeMcpServer(deps)`, calls `mcpServer.connect()`, processes `initialize`, and returns `InitializeResult`. |
+| **Request / Response Correlation** | `httpTransport.onmessage` tags `relatedRequestId = message.id`; response from Companion is passed to `httpTransport.send(message, { relatedRequestId })` so `StreamableHTTPServerTransport` writes to the matching HTTP/SSE response. | `McpServer` preserves `options.relatedRequestId` when calling `tunnelTransport.send()`. |
+| **Notifications** | Server-to-client notifications with `relatedRequestId` stream on the in-flight `POST` SSE; standalone notifications (no `relatedRequestId`) stream on `GET /mcp` SSE if open. | `McpServer` emits notifications via `tunnelTransport.send()`. |
+| **Cancellation** | Client `notifications/cancelled` arrives on `POST /mcp` and is forwarded via `mcp_jsonrpc`; if client aborts HTTP `POST` without `notifications/cancelled`, Gateway synthesizes `notifications/cancelled` for that `requestId`. | `McpServer` aborts the in-flight request `AbortSignal` when `notifications/cancelled` is delivered. |
+| **Session Deletion** | `DELETE /mcp` or idle TTL (30 min) closes `httpTransport` and sends `session_close`. | Calls `mcpServer.close()` and removes `TunnelServerTransport` from the session map. |
+| **Errors & Disconnects** | If WSS tunnel is disconnected when `POST /mcp` arrives, Gateway returns JSON-RPC error `-32000` (`TRANSPORT_DISCONNECTED`) or HTTP `503`. | If WSS tunnel drops, Companion closes all remote `TunnelServerTransport` / `McpServer` sessions (preserving `LocalhostWebSocketTransport` and `dbHandle`). |
+| **Reconnection** | When Companion reconnects its WSS tunnel, clients must re-`initialize` new MCP sessions (or use `EventStore` if SSE resumption is added later). | Re-establishes WSS tunnel and awaits new `session_open` envelopes. |
 
 ---
 
@@ -107,3 +205,4 @@ Available in `@modelcontextprotocol/sdk/server/streamableHttp.js` (`StreamableHT
 
 1. **Per-tab Mutex vs. Optimistic Concurrency:** Whether concurrent remote + local clients targeting the same `tabId` should queue per `tabId` or fail fast with `TAB_BUSY`.
 2. **Stdio-to-Companion IPC:** Whether local `stdio` clients should talk to an already-running companion daemon over a local named pipe / Unix domain socket (see [REMOTE_ARCHITECTURE.md](file:///c:/Users/User/projects/webbrdige/docs/REMOTE_ARCHITECTURE.md) §3).
+3. **SSE Resumption (`EventStore`) Across WSS Reconnects:** Whether the Gateway should buffer SSE events in an `EventStore` to support `Last-Event-ID` resumption if the Companion's WSS tunnel blips mid-request, or require client re-initialization.

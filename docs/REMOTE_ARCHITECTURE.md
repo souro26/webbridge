@@ -24,8 +24,8 @@ Allow cloud-hosted AI clients (e.g., web assistants supporting Remote MCP over H
             | HTTPS (Streamable HTTP MCP + OAuth 2.1 Bearer)
             v
 +-----------------------+
-|   HTTPS MCP Gateway   |  (Public edge: TLS, OAuth, rate limit, session routing)
-|   (Stateless / Edge)  |
+|   HTTPS MCP Gateway   |  (Control-Plane Stateful / Ephemeral Routing)
+|   (OAuth + Streamable |   Persists: pairing/revocation; Zero user data)
 +-----------+-----------+
             ^
             | Outbound Authenticated WSS Tunnel (initiated by local companion)

@@ -24,9 +24,22 @@ Direct inspection of the existing codebase reveals six concrete security limitat
 
 ---
 
-## 2. v0.2 Remote & Local Security Design
+## 2. Implemented Security Controls (v0.1 / M2) vs. Proposed Controls (v0.2)
 
-### A. Pairing Between Local Companion and Remote Gateway
+| Control | Current Status | Notes / Evidence |
+| --- | --- | --- |
+| Loopback-only binding (`127.0.0.1`) | **Implemented & Tested** | `LocalhostWebSocketTransport` rejects non-loopback hosts (`tests/integration/websocket-bridge.test.ts`). |
+| Per-install 32-byte token (`>= 16` chars, fail-closed) | **Implemented & Tested** | `apps/mcp-server/src/config.ts` + `apps/extension/src/background/index.ts`; tested in `websocket-bridge.test.ts` & `extension-mcp.spec.ts`. |
+| `http:` / `https:` URL scheme enforcement | **Implemented & Tested** | `apps/extension/src/background/index.ts` (`validateHttpUrl`). |
+| `input[type="password"]` hard-block (`SENSITIVE_FIELD_BLOCKED`) | **Implemented & Tested** | `apps/extension/src/content/index.ts`; tested in `tests/e2e/extension-mcp.spec.ts`. |
+| Explicit `approvalStatus: 'pending'` memory staging | **Implemented & Tested** | `packages/memory-core/src/repository.ts`; tested in `sqlite-memory.test.ts` & `mcp-server.test.ts`. |
+| `crypto.timingSafeEqual`, 5s auth timeout, post-auth socket replacement | **Proposed (Not Implemented)** | Planned for v0.2 Stage 1. |
+| Out-of-band Chrome UI confirmation for sensitive actions | **Proposed (Not Implemented)** | v0.1 currently uses an in-band `confirmed: true` boolean on `browser_click`; v0.2 replaces this with out-of-band UI approval. |
+| OAuth 2.1 + PKCE, Ed25519 device pairing, token rotation/revocation | **Proposed (Not Implemented)** | Planned for v0.2 Stage 4 (Gateway). |
+| Gateway rate limiting, session isolation, OS Keychain secret storage | **Proposed (Not Implemented)** | Planned for v0.2 Stages 3–4. |
+| Untrusted webpage delimiters & post-read memory guard | **Proposed (Not Implemented)** | Planned for v0.2. |
+
+### A. Pairing Between Local Companion and Remote Gateway (Proposed — v0.2)
 - **Device-Code Pairing Flow (OAuth 2.0 Device Authorization style):**
   1. Companion generates an Ed25519 keypair locally (private key stored in OS Keychain / Windows DPAPI where available, never transmitted).
   2. Companion requests a short-lived (5-minute) pairing code from the Gateway (`POST /pair/start`) with its public key.
@@ -47,8 +60,8 @@ Direct inspection of the existing codebase reveals six concrete security limitat
 - **Gateway:** TLS 1.3 only, HSTS enabled, strict `Origin` header validation on Streamable HTTP endpoints (`403` on unexpected origins).
 - **Local Secrets:** Store Gateway refresh tokens and Ed25519 private keys in OS credential storage (Windows Credential Manager / macOS Keychain / libsecret) with encrypted file fallback.
 
-### E. Out-of-Band Authorization for Sensitive Browser Operations
-**The model must never be able to approve its own sensitive action by setting a boolean argument** (such as `confirmed: true` in v0.1).
+### E. Out-of-Band Authorization for Sensitive Browser Operations (Proposed — v0.2)
+> **Note:** Out-of-band confirmation is **not yet implemented**. In v0.1/M2, `browser_click` uses an in-band `confirmed: true` boolean checked against `isSensitiveSubmission()`. In v0.2, **the model must never be able to approve its own sensitive action by setting a boolean argument**.
 
 In v0.2, `browser_click`, `browser_type`, and future file/download tools must classify sensitive operations and enforce **out-of-band human confirmation** in the Chrome Extension UI (Side Panel / Chrome confirmation dialog) before execution:
 

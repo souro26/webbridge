@@ -85,6 +85,7 @@ These are two incompatible transport-ownership models. Below is the formal compa
 1. **Local Multi-Host IPC Mechanism:** Whether local `stdio` clients (Claude Desktop + Cursor running simultaneously alongside a Companion Daemon) should connect via Windows Named Pipe (`\\.\pipe\webbridge-mcp`) / Unix socket or a token-authenticated `127.0.0.1` IPC socket.
 2. **Per-Tab Concurrency Policy:** Whether concurrent local + remote calls targeting the same Chrome `tabId` serialize in a per-tab queue or fail fast with `TAB_BUSY`.
 3. **Gateway Hosting Model:** Self-hosted Node service vs. edge runtime (`WebStandardStreamableHTTPServerTransport` + Durable Objects / Redis for tunnel routing).
+4. **SSE Resumption (`EventStore`) Across WSS Reconnects:** Whether the Gateway buffers SSE events for `Last-Event-ID` replay when the Companion WSS tunnel blips, or requires clients to re-initialize.
 
 ---
 
