@@ -230,4 +230,105 @@ describe('BridgeConnectionManager reliability', () => {
     manager.dispose();
     expect(clearAlarm).toHaveBeenCalled();
   });
+
+  it('requires exact matching heartbeat ack seq and prevents alarm from extending deadline', async () => {
+    const sockets: FakeSocket[] = [];
+    const calcBackoff = vi.fn(() => 2000);
+
+    const manager = new BridgeConnectionManager({
+      getSettings: async () => ({ port: 37412, token: 'valid-token-123456' }),
+      createSocket: () => {
+        const ws = new FakeSocket();
+        sockets.push(ws);
+        return ws;
+      },
+      getClientVersion: () => '0.1.2',
+      onStatusChange: () => {},
+      onBridgeRequest: async () => {},
+      scheduleKeepaliveAlarm: () => {},
+      clearKeepaliveAlarm: () => {},
+      heartbeatIntervalMs: 20_000,
+      heartbeatTimeoutMs: 5_000,
+      calculateBackoff: calcBackoff,
+    });
+
+    await manager.connect();
+    const s1 = sockets[0]!;
+    s1.simulateOpen();
+    s1.simulateMessage({
+      type: 'auth_ack',
+      requestId: '11111111-1111-4111-8111-111111111111',
+      authenticated: true,
+      timestamp: new Date().toISOString(),
+    });
+
+    // Heartbeat #1 sent at 20s (deadline at 25s)
+    vi.advanceTimersByTime(20_000);
+    expect(s1.sent.filter((s) => s.includes('"heartbeat"'))).toHaveLength(1);
+
+    // Unrelated valid messages (request + tab_updated event) must NOT clear heartbeat timeout
+    s1.simulateMessage({
+      type: 'request',
+      requestId: '33333333-3333-4333-8333-333333333333',
+      correlationId: '44444444-4444-4444-8444-444444444444',
+      action: 'browser_get_tabs',
+      payload: {},
+      timestamp: new Date().toISOString(),
+    });
+    s1.simulateMessage({
+      type: 'event',
+      event: 'tab_updated',
+      payload: {},
+      timestamp: new Date().toISOString(),
+    });
+
+    // Wrong seq and malformed heartbeat ack must NOT clear heartbeat timeout
+    s1.simulateMessage({
+      type: 'event',
+      event: 'heartbeat',
+      payload: { ack: true, seq: 999 },
+      timestamp: new Date().toISOString(),
+    });
+    s1.simulateMessage({
+      type: 'event',
+      event: 'heartbeat',
+      payload: { seq: 1 }, // missing ack: true
+      timestamp: new Date().toISOString(),
+    });
+
+    // Matching ack for seq 1 clears timeout + duplicate ack is harmless
+    s1.simulateMessage({
+      type: 'event',
+      event: 'heartbeat',
+      payload: { ack: true, seq: 1 },
+      timestamp: new Date().toISOString(),
+    });
+    s1.simulateMessage({
+      type: 'event',
+      event: 'heartbeat',
+      payload: { ack: true, seq: 1 },
+      timestamp: new Date().toISOString(),
+    });
+
+    vi.advanceTimersByTime(6_000);
+    expect(manager.getStatus().state).toBe('connected');
+
+    // Trigger heartbeat #2 at 40s (14s more -> total 20s since heartbeat #1)
+    vi.advanceTimersByTime(14_000);
+    expect(s1.sent.filter((s) => s.includes('"heartbeat"'))).toHaveLength(2);
+
+    // Advance 3s, then fire keepalive alarm while heartbeat #2 is outstanding:
+    // must NOT send overlapping heartbeat or extend the remaining 2s deadline!
+    vi.advanceTimersByTime(3_000);
+    manager.onKeepaliveAlarm();
+    expect(s1.sent.filter((s) => s.includes('"heartbeat"'))).toHaveLength(2);
+
+    // Remaining 2s expires -> socket closes with 4000 and schedules reconnect exactly once
+    vi.advanceTimersByTime(2_000);
+    expect(s1.closedWith?.code).toBe(4000);
+    expect(manager.getStatus().state).toBe('reconnecting');
+    expect(calcBackoff).toHaveBeenCalledTimes(1);
+
+    manager.dispose();
+  });
 });

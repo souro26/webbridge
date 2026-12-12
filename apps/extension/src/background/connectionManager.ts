@@ -53,6 +53,7 @@ export class BridgeConnectionManager {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatSeq = 0;
+  private outstandingHeartbeatSeq: number | null = null;
 
   private nextRetryInMs: number | undefined;
   private lastError: string | undefined;
@@ -176,9 +177,6 @@ export class BridgeConnectionManager {
         const parsed = BridgeWireMessageSchema.safeParse(json);
         if (!parsed.success) return;
 
-        // Any valid wire message proves the connection is alive.
-        this.clearHeartbeatTimeout();
-
         const msg = parsed.data;
         if (msg.type === 'auth_ack') {
           if (msg.authenticated) {
@@ -208,6 +206,14 @@ export class BridgeConnectionManager {
         }
 
         if (msg.type === 'event' && msg.event === 'heartbeat') {
+          if (
+            this.outstandingHeartbeatSeq !== null &&
+            msg.payload?.ack === true &&
+            typeof msg.payload?.seq === 'number' &&
+            msg.payload.seq === this.outstandingHeartbeatSeq
+          ) {
+            this.clearHeartbeatTimeout();
+          }
           return;
         }
 
@@ -393,9 +399,18 @@ export class BridgeConnectionManager {
       return;
     }
 
-    this.clearHeartbeatTimeout();
+    // Never overlap heartbeats or extend an outstanding heartbeat deadline.
+    if (this.outstandingHeartbeatSeq !== null || this.heartbeatTimeoutTimer !== null) {
+      return;
+    }
+
+    const seq = ++this.heartbeatSeq;
+    this.outstandingHeartbeatSeq = seq;
+
     this.heartbeatTimeoutTimer = setTimeout(() => {
       if (gen !== this.connectionGeneration || ws !== this.activeSocket) return;
+      this.outstandingHeartbeatSeq = null;
+      this.heartbeatTimeoutTimer = null;
       this.lastError = 'Bridge heartbeat timed out';
       ws.close(4000, 'Heartbeat timeout');
     }, this.heartbeatTimeoutMs);
@@ -404,13 +419,14 @@ export class BridgeConnectionManager {
       JSON.stringify({
         type: 'event',
         event: 'heartbeat',
-        payload: { seq: ++this.heartbeatSeq },
+        payload: { seq },
         timestamp: new Date().toISOString(),
       }),
     );
   }
 
   private clearHeartbeatTimeout(): void {
+    this.outstandingHeartbeatSeq = null;
     if (this.heartbeatTimeoutTimer !== null) {
       clearTimeout(this.heartbeatTimeoutTimer);
       this.heartbeatTimeoutTimer = null;
