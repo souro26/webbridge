@@ -1,7 +1,11 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { TransportBrowserController } from '@webbridge/browser-core';
-import { initializeDatabase, SqliteMemoryRepository } from '@webbridge/memory-core';
+import { type BrowserController, TransportBrowserController } from '@webbridge/browser-core';
+import {
+  initializeDatabase,
+  type MemoryRepository,
+  SqliteMemoryRepository,
+} from '@webbridge/memory-core';
 import {
   SaveUserFeedbackInputSchema,
   UpdateMemoryInputSchema,
@@ -12,8 +16,33 @@ import type { Logger } from '../logger.js';
 import { registerBrowserTools, registerMemoryTools } from '../tools/index.js';
 import { LocalhostWebSocketTransport } from '../transport/index.js';
 
+export interface WebBridgeMcpDeps {
+  browserController: BrowserController;
+  memoryRepository: MemoryRepository;
+  serverInfo?: {
+    name?: string;
+    version?: string;
+  };
+}
+
 export interface WebBridgeRuntime {
   stop(): Promise<void>;
+}
+
+/**
+ * Creates a configured McpServer wired to the shared BrowserController and
+ * MemoryRepository without binding it to a specific MCP transport.
+ */
+export function createWebBridgeMcpServer(deps: WebBridgeMcpDeps): McpServer {
+  const mcpServer = new McpServer({
+    name: deps.serverInfo?.name ?? 'webbridge',
+    version: deps.serverInfo?.version ?? '0.1.1',
+  });
+
+  registerBrowserTools(mcpServer, deps.browserController);
+  registerMemoryTools(mcpServer, deps.memoryRepository);
+
+  return mcpServer;
 }
 
 export async function startWebBridgeServer(
@@ -66,13 +95,10 @@ export async function startWebBridgeServer(
     config.requestTimeoutMs,
   );
 
-  const mcpServer = new McpServer({
-    name: 'webbridge',
-    version: '0.1.0',
+  const mcpServer = createWebBridgeMcpServer({
+    browserController,
+    memoryRepository,
   });
-
-  registerBrowserTools(mcpServer, browserController);
-  registerMemoryTools(mcpServer, memoryRepository);
 
   const stdioTransport = new StdioServerTransport();
   await mcpServer.connect(stdioTransport);

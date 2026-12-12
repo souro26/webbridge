@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type {
   BrowserTransport,
@@ -15,6 +15,8 @@ import {
 } from '@webbridge/shared';
 import type { Logger } from '../logger.js';
 
+const DEFAULT_AUTH_TIMEOUT_MS = 5_000;
+
 interface PendingRequest {
   resolve: (response: BridgeResponseMessage) => void;
   reject: (error: Error) => void;
@@ -27,22 +29,35 @@ export interface LocalhostWebSocketTransportOptions {
   port: number;
   authToken: string;
   logger: Logger;
+  authTimeoutMs?: number;
 }
 
-/**
- * Localhost-only WebSocket transport for v0.1.
- * Binds strictly to 127.0.0.1 and requires an explicit auth_hello handshake
- * before accepting bridge responses or dispatching requests.
- */
 export type ClientRequestHandler = (
   action: ClientMemoryAction,
   payload: Record<string, unknown>,
 ) => Promise<unknown>;
 
+function timingSafeTokenMatch(provided: string, expected: string): boolean {
+  const providedBuf = Buffer.from(provided, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(providedBuf, expectedBuf);
+}
+
+/**
+ * Localhost-only WebSocket transport for v0.1.1.
+ * Binds strictly to 127.0.0.1, enforces a 5-second auth_hello handshake timeout
+ * with constant-time token comparison, and never disconnects an active
+ * authenticated extension when unauthenticated sockets connect.
+ */
 export class LocalhostWebSocketTransport implements BrowserTransport {
   private wss: WebSocketServer | null = null;
   private activeSocket: WebSocket | null = null;
   private authenticated = false;
+  private readonly authTimeoutMs: number;
+  private readonly pendingAuth = new Map<WebSocket, NodeJS.Timeout>();
   private readonly pending = new Map<string, PendingRequest>();
   private readonly eventHandlers = new Set<BridgeEventHandler>();
   private readonly disconnectHandlers = new Set<ConnectionStateHandler>();
@@ -61,6 +76,7 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
         'Bridge authentication token must be at least 16 characters',
       );
     }
+    this.authTimeoutMs = options.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS;
   }
 
   setClientRequestHandler(handler: ClientRequestHandler): void {
@@ -98,21 +114,26 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
   }
 
   async stop(): Promise<void> {
-    for (const [requestId, entry] of this.pending.entries()) {
-      clearTimeout(entry.timer);
-      entry.reject(
-        new WebBridgeError('TRANSPORT_DISCONNECTED', 'Bridge transport stopping', {
-          correlationId: entry.correlationId,
-        }),
-      );
-      this.pending.delete(requestId);
+    this.rejectAllPending('Bridge transport stopping');
+
+    for (const [socket, timer] of this.pendingAuth.entries()) {
+      clearTimeout(timer);
+      this.pendingAuth.delete(socket);
+      socket.removeAllListeners();
+      if (socket.readyState === 0 || socket.readyState === 1) {
+        socket.close(1001, 'Server shutting down');
+      }
     }
 
     if (this.activeSocket) {
-      this.activeSocket.close();
+      const active = this.activeSocket;
       this.activeSocket = null;
+      this.authenticated = false;
+      active.removeAllListeners();
+      if (active.readyState === 0 || active.readyState === 1) {
+        active.close(1000, 'Server shutting down');
+      }
     }
-    this.authenticated = false;
 
     if (this.wss) {
       await new Promise<void>((resolve) => this.wss?.close(() => resolve()));
@@ -183,20 +204,57 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
     return () => this.disconnectHandlers.delete(handler);
   }
 
+  private rejectAllPending(reason: string): void {
+    for (const [requestId, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      this.pending.delete(requestId);
+      entry.reject(
+        new WebBridgeError('TRANSPORT_DISCONNECTED', reason, {
+          correlationId: entry.correlationId,
+        }),
+      );
+    }
+  }
+
+  private clearPendingAuth(socket: WebSocket): void {
+    const timer = this.pendingAuth.get(socket);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingAuth.delete(socket);
+    }
+  }
+
   private handleConnection(socket: WebSocket): void {
     this.options.logger.info('Extension WebSocket connection opened; awaiting auth_hello');
+    let socketAuthenticated = false;
 
-    if (this.activeSocket && this.activeSocket !== socket) {
-      this.activeSocket.close(1000, 'Replaced by newer extension connection');
-    }
+    const authTimer = setTimeout(() => {
+      if (socketAuthenticated) return;
+      this.pendingAuth.delete(socket);
+      this.options.logger.warn('Extension WebSocket authentication timed out');
+      if (socket.readyState === 1) {
+        socket.send(
+          JSON.stringify({
+            type: 'auth_ack',
+            requestId: randomUUID(),
+            authenticated: false,
+            error: {
+              code: 'TIMEOUT',
+              message: 'Authentication handshake timed out',
+            },
+            timestamp: new Date().toISOString(),
+          }),
+        );
+      }
+      socket.close(4001, 'Authentication timeout');
+    }, this.authTimeoutMs);
 
-    this.activeSocket = socket;
-    this.authenticated = false;
+    this.pendingAuth.set(socket, authTimer);
 
-    socket.on('message', (raw) => {
+    const onMessage = (raw: unknown) => {
       let parsedJson: unknown;
       try {
-        parsedJson = JSON.parse(raw.toString('utf8'));
+        parsedJson = JSON.parse(String(raw));
       } catch {
         this.options.logger.warn('Received invalid JSON over bridge WebSocket');
         return;
@@ -213,38 +271,54 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
       const msg = parsed.data;
 
       if (msg.type === 'auth_hello') {
-        const ok = msg.token === this.options.authToken;
-        this.authenticated = ok;
+        this.clearPendingAuth(socket);
+        const ok = timingSafeTokenMatch(msg.token, this.options.authToken);
+
+        if (!ok) {
+          socket.send(
+            JSON.stringify({
+              type: 'auth_ack',
+              requestId: msg.requestId,
+              authenticated: false,
+              error: {
+                code: 'AUTH_FAILED',
+                message: 'Invalid bridge authentication token',
+              },
+              timestamp: new Date().toISOString(),
+            }),
+          );
+          this.options.logger.warn('Extension WebSocket authentication failed');
+          socket.close(4001, 'Authentication failed');
+          return;
+        }
+
+        // Replace any prior authenticated socket only after the new socket succeeds.
+        const previousSocket = this.activeSocket;
+        socketAuthenticated = true;
+        this.activeSocket = socket;
+        this.authenticated = true;
 
         socket.send(
           JSON.stringify({
             type: 'auth_ack',
             requestId: msg.requestId,
-            authenticated: ok,
-            ...(ok
-              ? {}
-              : {
-                  error: {
-                    code: 'AUTH_FAILED',
-                    message: 'Invalid bridge authentication token',
-                  },
-                }),
+            authenticated: true,
             timestamp: new Date().toISOString(),
           }),
         );
 
-        if (!ok) {
-          this.options.logger.warn('Extension WebSocket authentication failed');
-          socket.close(4001, 'Authentication failed');
-        } else {
-          this.options.logger.info('Extension WebSocket authenticated', {
-            clientVersion: msg.clientVersion,
-          });
+        this.options.logger.info('Extension WebSocket authenticated', {
+          clientVersion: msg.clientVersion,
+        });
+
+        if (previousSocket && previousSocket !== socket) {
+          previousSocket.close(1000, 'Replaced by newer extension connection');
         }
         return;
       }
 
-      if (!this.authenticated) {
+      if (!socketAuthenticated || this.activeSocket !== socket) {
+        this.clearPendingAuth(socket);
         this.options.logger.warn('Rejected unauthenticated bridge message', { type: msg.type });
         socket.close(4001, 'Authentication required');
         return;
@@ -269,18 +343,32 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
       if (msg.type === 'client_request') {
         void this.handleClientRequest(socket, msg.requestId, msg.action, msg.payload);
       }
-    });
+    };
 
-    socket.on('close', () => {
+    const onError = () => {
+      this.options.logger.warn('Bridge WebSocket socket error');
+    };
+
+    const onClose = () => {
+      this.clearPendingAuth(socket);
+      socket.removeListener('message', onMessage);
+      socket.removeListener('error', onError);
+      socket.removeListener('close', onClose);
+
       if (this.activeSocket === socket) {
         this.activeSocket = null;
         this.authenticated = false;
+        this.rejectAllPending('Chrome extension disconnected');
         for (const handler of this.disconnectHandlers) {
           handler();
         }
       }
       this.options.logger.info('Extension WebSocket connection closed');
-    });
+    };
+
+    socket.on('message', onMessage);
+    socket.on('error', onError);
+    socket.on('close', onClose);
   }
 
   private async handleClientRequest(

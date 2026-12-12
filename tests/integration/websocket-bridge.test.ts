@@ -83,7 +83,7 @@ describe('LocalhostWebSocketTransport & BrowserController integration', () => {
     ).toThrowError(WebBridgeError);
   });
 
-  it('rejects invalid authentication tokens and unauthenticated messages', async () => {
+  it('rejects invalid authentication tokens (including different length) and unauthenticated messages', async () => {
     const port = await getFreePort();
     const transport = new LocalhostWebSocketTransport({
       host: '127.0.0.1',
@@ -94,6 +94,7 @@ describe('LocalhostWebSocketTransport & BrowserController integration', () => {
     transports.push(transport);
     await transport.start();
 
+    // Wrong token of different length
     const ws = await connectClient(port);
     sockets.push(ws);
 
@@ -117,6 +118,177 @@ describe('LocalhostWebSocketTransport & BrowserController integration', () => {
     expect(ack.authenticated).toBe(false);
     expect((ack.error as Record<string, unknown>).code).toBe('AUTH_FAILED');
     expect(await closePromise).toBe(4001);
+    expect(transport.isConnected()).toBe(false);
+
+    // Missing authentication (sending event without auth_hello)
+    const wsUnauth = await connectClient(port);
+    sockets.push(wsUnauth);
+    const unauthClose = new Promise<number>((resolve) => {
+      wsUnauth.once('close', (code) => resolve(code));
+    });
+    wsUnauth.send(
+      JSON.stringify({
+        type: 'event',
+        event: 'heartbeat',
+        payload: {},
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect(await unauthClose).toBe(4001);
+  });
+
+  it('enforces handshake timeout and prevents unauthenticated sockets from disconnecting active extension', async () => {
+    const port = await getFreePort();
+    const transport = new LocalhostWebSocketTransport({
+      host: '127.0.0.1',
+      port,
+      authToken: 'secret-token-123456',
+      logger: noopLogger,
+      authTimeoutMs: 120,
+    });
+    transports.push(transport);
+    await transport.start();
+
+    // 1. Authenticate legitimate extension
+    const activeWs = await connectClient(port);
+    sockets.push(activeWs);
+    const ackPromise = nextJsonMessage(activeWs);
+    activeWs.send(
+      JSON.stringify({
+        type: 'auth_hello',
+        requestId: randomUUID(),
+        token: 'secret-token-123456',
+        clientVersion: '0.1.0',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect((await ackPromise).authenticated).toBe(true);
+    expect(transport.isConnected()).toBe(true);
+
+    // 2. Rogue socket connects and never sends auth_hello -> times out cleanly
+    const silentWs = await connectClient(port);
+    sockets.push(silentWs);
+    const silentAck = nextJsonMessage(silentWs);
+    const silentClose = new Promise<number>((resolve) => {
+      silentWs.once('close', (code) => resolve(code));
+    });
+    expect((await silentAck).authenticated).toBe(false);
+    expect(await silentClose).toBe(4001);
+
+    // 3. Rogue socket connects with invalid token -> rejected without dropping activeWs
+    const badWs = await connectClient(port);
+    sockets.push(badWs);
+    const badClose = new Promise<number>((resolve) => {
+      badWs.once('close', (code) => resolve(code));
+    });
+    badWs.send(
+      JSON.stringify({
+        type: 'auth_hello',
+        requestId: randomUUID(),
+        token: 'invalid-token-000000',
+        clientVersion: '0.1.0',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect(await badClose).toBe(4001);
+
+    // Active extension is still connected and working!
+    expect(transport.isConnected()).toBe(true);
+    const controller = new TransportBrowserController(transport, 1000);
+    activeWs.once('message', (raw) => {
+      const req = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      activeWs.send(
+        JSON.stringify({
+          type: 'response',
+          requestId: req.requestId,
+          correlationId: req.correlationId,
+          ok: true,
+          payload: { tabs: [] },
+          timestamp: new Date().toISOString(),
+        }),
+      );
+    });
+    expect((await controller.getTabs({})).tabs).toEqual([]);
+  });
+
+  it('handles simultaneous connections, fails pending requests on disconnect, and cleans up on stop()', async () => {
+    const port = await getFreePort();
+    const transport = new LocalhostWebSocketTransport({
+      host: '127.0.0.1',
+      port,
+      authToken: 'secret-token-123456',
+      logger: noopLogger,
+    });
+    transports.push(transport);
+    await transport.start();
+
+    const [s1, s2] = await Promise.all([connectClient(port), connectClient(port)]);
+    sockets.push(s1, s2);
+
+    const s1Closed = new Promise<number>((resolve) => {
+      s1.once('close', (code) => resolve(code));
+    });
+
+    const ack1 = nextJsonMessage(s1);
+    s1.send(
+      JSON.stringify({
+        type: 'auth_hello',
+        requestId: randomUUID(),
+        token: 'secret-token-123456',
+        clientVersion: '0.1.0',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect((await ack1).authenticated).toBe(true);
+
+    // s2 authenticates and replaces s1 cleanly
+    const ack2 = nextJsonMessage(s2);
+    s2.send(
+      JSON.stringify({
+        type: 'auth_hello',
+        requestId: randomUUID(),
+        token: 'secret-token-123456',
+        clientVersion: '0.1.0',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect((await ack2).authenticated).toBe(true);
+    expect(await s1Closed).toBe(1000);
+    expect(transport.isConnected()).toBe(true);
+
+    // Pending browser request fails immediately with TRANSPORT_DISCONNECTED when s2 drops
+    const controller = new TransportBrowserController(transport, 5000);
+    const pendingCall = controller.getTabs({});
+    const pendingCallExpectation = expect(pendingCall).rejects.toMatchObject({
+      code: 'TRANSPORT_DISCONNECTED',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    s2.close();
+    await pendingCallExpectation;
+    expect(transport.isConnected()).toBe(false);
+
+    // Server shutdown cleanup rejects pending requests and closes sockets
+    const s3 = await connectClient(port);
+    sockets.push(s3);
+    const ack3 = nextJsonMessage(s3);
+    s3.send(
+      JSON.stringify({
+        type: 'auth_hello',
+        requestId: randomUUID(),
+        token: 'secret-token-123456',
+        clientVersion: '0.1.0',
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    expect((await ack3).authenticated).toBe(true);
+
+    const pendingOnStop = controller.getTabs({});
+    const pendingOnStopExpectation = expect(pendingOnStop).rejects.toMatchObject({
+      code: 'TRANSPORT_DISCONNECTED',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await transport.stop();
+    await pendingOnStopExpectation;
     expect(transport.isConnected()).toBe(false);
   });
 
