@@ -7,7 +7,8 @@ Proposed (v0.2)
 WebBridge v0.1 (`apps/mcp-server/src/services/server.ts`) creates a single `McpServer` bound to `StdioServerTransport`. In `@modelcontextprotocol/sdk` (`1.32.2`), each `McpServer` instance binds 1:1 to a single `Transport`. Supporting cloud-hosted AI clients requires `StreamableHTTPServerTransport` with concurrent per-client sessions (`mcp-session-id`), without duplicating tool schemas or business logic.
 
 ## Decision
-Extract a `createWebBridgeMcpServer({ browserController, memoryRepository })` factory that registers the 13 tools onto a fresh `McpServer` per transport/session, while sharing singleton `TransportBrowserController` and `SqliteMemoryRepository` instances underneath.
+1. Adopt **Option A** ([ARCHITECTURE_REVIEW.md](file:///c:/Users/User/projects/webbrdige/docs/ARCHITECTURE_REVIEW.md)): the **HTTPS MCP Gateway** owns `StreamableHTTPServerTransport` at the HTTP/SSE edge, while the **Local Companion** owns `StdioServerTransport` (local) and `TunnelServerTransport` (remote JSON-RPC over WSS).
+2. Extract a `createWebBridgeMcpServer({ browserController, memoryRepository })` factory in `apps/mcp-server` that registers the 13 tools onto a fresh `McpServer` per transport/session, while sharing singleton `TransportBrowserController` and `SqliteMemoryRepository` instances underneath.
 
 ## Consequences
 - **Positive:** Zero duplicated tool definitions across `StdioServerTransport` and `StreamableHTTPServerTransport`.

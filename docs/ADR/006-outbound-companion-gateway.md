@@ -8,7 +8,7 @@ Cloud-hosted AI clients require a public `https://` MCP endpoint, but user machi
 
 ## Decision
 1. Evolve `apps/mcp-server` into a single-owner **Local WebBridge Companion** that exclusively owns `LocalhostWebSocketTransport` (`127.0.0.1:37412`) and `webbridge.sqlite`, exposing local IPC for `stdio` shims and opening an **outbound** authenticated `wss://` tunnel to the gateway.
-2. Introduce a separate, stateless **HTTPS MCP Gateway** that terminates public TLS 1.3 + `StreamableHTTPServerTransport` and routes requests over the companion's outbound tunnel without persisting user memories or webpage data.
+2. Introduce a separate **HTTPS MCP Gateway** that terminates public TLS 1.3 + `StreamableHTTPServerTransport` and forwards discrete MCP JSON-RPC envelopes over the companion's outbound tunnel. The Gateway persists only control-plane pairing/revocation metadata (`userId`, `deviceId`, public keys) and keeps tunnel/session routing ephemeral, storing **zero** user memories or webpage content.
 
 ## Consequences
 - **Positive:** Zero inbound ports on the user's machine; user data stays local in SQLite; no split-brain ownership of SQLite or the Chrome extension socket.

@@ -68,10 +68,15 @@ In v0.2, `apps/mcp-server` evolves into the **Local WebBridge Companion** with t
 
 ### B. Is a Separate HTTPS MCP Gateway Needed?
 **Yes.** A local user machine behind NAT/firewalls cannot terminate public HTTPS with a valid domain certificate or receive inbound OAuth callbacks reliably. A lightweight **HTTPS MCP Gateway** is required to:
-- Terminate TLS 1.3 on a public `https://` URL required by cloud AI clients.
+- Terminate TLS 1.3 and `StreamableHTTPServerTransport` on a public `https://` URL required by cloud AI clients.
 - Enforce OAuth 2.1 / Bearer token authentication and per-user/per-device rate limits before any traffic reaches the user's machine.
-- Route incoming Streamable HTTP MCP requests (`POST /mcp`, `GET /mcp`) to the user's active outbound companion tunnel by `deviceId`.
-- **Zero persistence of user data:** The gateway must not store webpage contents, screenshots, or SQLite memories; it is a stateless/ephemeral routing proxy (holding only device pairing metadata and active tunnel mappings).
+- Route incoming MCP JSON-RPC requests (`POST /mcp`, `GET /mcp`) to the user's active outbound companion tunnel by `deviceId`.
+
+#### Gateway State Model (Persistent vs. Ephemeral)
+The Gateway is **not** stateless; it maintains minimal control-plane state while storing **zero user content**:
+- **Persistent state:** `userId` records, paired `deviceId` records, Ed25519 device public keys, OAuth client/refresh metadata, and device revocation lists.
+- **Ephemeral in-memory state:** Active outbound WSS tunnel connections (keyed by `deviceId`), active `StreamableHTTPServerTransport` sessions (keyed by `mcp-session-id`), SSE `EventStore` buffers (if enabled for short-lived reconnects), and per-user rate-limit counters.
+- **Never persisted at Gateway:** SQLite memories, style examples, user profiles, webpage text/HTML, or screenshots.
 
 ### C. Avoiding Two Owners of SQLite or the Browser Bridge
 - **Problem:** If a local `stdio` MCP client (e.g., Cursor) spawns `apps/mcp-server` *while* a remote companion process is also running, both would try to bind `127.0.0.1:37412` (`EADDRINUSE`) and open `webbridge.sqlite` concurrently.
@@ -97,8 +102,8 @@ In v0.2, `apps/mcp-server` evolves into the **Local WebBridge Companion** with t
 
 1. **Phase 1 (Zero breaking changes):** Extract `createWebBridgeMcpServer` factory in `apps/mcp-server` while keeping `StdioServerTransport` as default.
 2. **Phase 2 (Single-owner IPC):** Add local IPC daemon detection so multiple local `stdio` hosts (Claude Desktop + Cursor) can share one Companion process without `EADDRINUSE`.
-3. **Phase 3 (Outbound Tunnel Client):** Add `TunnelClient` in `apps/mcp-server` that connects outbound to a gateway URL and pipes `StreamableHTTPServerTransport` frames.
-4. **Phase 4 (HTTPS MCP Gateway):** Build `apps/gateway` (stateless Node/Edge service) with OAuth 2.1, pairing endpoints, and Streamable HTTP routing.
+3. **Phase 3 (Outbound Tunnel Client):** Add `TunnelServerTransport` in `apps/mcp-server` that connects outbound to a gateway URL and pipes JSON-RPC envelopes into per-session `McpServer` instances.
+4. **Phase 4 (HTTPS MCP Gateway):** Build `apps/gateway` terminating `StreamableHTTPServerTransport`, OAuth 2.1, persistent device-pairing metadata store, and WSS tunnel routing.
 
 ---
 

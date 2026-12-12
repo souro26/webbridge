@@ -18,13 +18,15 @@ Verified directly in [apps/mcp-server/src/services/server.ts](file:///c:/Users/U
 
 ---
 
-## 2. Target Multi-Transport Architecture (Proposed for v0.2)
+## 2. Target Multi-Transport Architecture (Proposed for v0.2 — Option A)
 
-To support both **local stdio** and **remote Streamable HTTP** without duplicating any tool schemas or business logic, we separate **shared core services** (singletons) from **per-session `McpServer` instances** (created by a factory).
+Per [ARCHITECTURE_REVIEW.md](file:///c:/Users/User/projects/webbrdige/docs/ARCHITECTURE_REVIEW.md), **Option A** is the chosen ownership model:
+- The **HTTPS MCP Gateway** terminates `StreamableHTTPServerTransport` at the public HTTP/SSE edge and manages `mcp-session-id` HTTP lifecycle.
+- The **Local Companion** (`apps/mcp-server`) never exposes HTTP to the internet. Instead, it creates per-session `McpServer` instances via `createWebBridgeMcpServer(deps)` and connects each one to either `StdioServerTransport` (local) or `TunnelServerTransport` (remote JSON-RPC envelopes over the outbound WSS tunnel).
 
 ```text
 +-------------------------------------------------------------------+
-| Shared Core Services (Singletons per Companion / Process)         |
+| Shared Core Services (Singletons in Local Companion)              |
 |  - SqliteMemoryRepository (single DatabaseHandle, WAL mode)       |
 |  - TransportBrowserController (single LocalhostWebSocketTransport)|
 +---------------------------------+---------------------------------+
@@ -33,10 +35,17 @@ To support both **local stdio** and **remote Streamable HTTP** without duplicati
           |                                               |
           v                                               v
 +-------------------------+             +-----------------------------------+
-| Stdio Adapter           |             | Streamable HTTP Session Manager   |
+| Local Stdio Adapter     |             | Remote Tunnel Session Manager     |
 | (1 McpServer instance)  |             | (N McpServer instances, keyed by  |
-| StdioServerTransport    |             |  mcp-session-id)                  |
-+-------------------------+             +-----------------------------------+
+| StdioServerTransport    |             |  Gateway mcp-session-id)          |
++-------------------------+             | TunnelServerTransport             |
+                                        +-----------------+-----------------+
+                                                          | Outbound WSS
+                                                          v
+                                        +-----------------------------------+
+                                        | HTTPS MCP Gateway                 |
+                                        | StreamableHTTPServerTransport     |
+                                        +-----------------------------------+
 ```
 
 ### Shared Factory: `createWebBridgeMcpServer(deps)`
@@ -70,14 +79,15 @@ Both transports call `createWebBridgeMcpServer(deps)`:
 - **Lifecycle:** Single `McpServer` connected to `StdioServerTransport`. Process exits on `SIGINT`/`SIGTERM` or `stdin` EOF.
 - **Logging:** Strictly `stderr` JSON lines (`apps/mcp-server/src/logger.ts`); `stdout` reserved for JSON-RPC.
 
-### B. Remote `StreamableHTTPServerTransport`
+### B. Remote `StreamableHTTPServerTransport` (at Gateway) + `TunnelServerTransport` (at Companion)
 Available in `@modelcontextprotocol/sdk/server/streamableHttp.js` (`StreamableHTTPServerTransport`) and `webStandardStreamableHttp.js` (`WebStandardStreamableHTTPServerTransport`).
 
-- **Use case:** Cloud-hosted AI clients connecting to the HTTPS MCP Gateway (which forwards requests to the local companion over an authenticated outbound tunnel — see [REMOTE_ARCHITECTURE.md](file:///c:/Users/User/projects/webbrdige/docs/REMOTE_ARCHITECTURE.md)).
-- **Session Management:**
-  - Each `initialize` POST without an `mcp-session-id` header allocates a new `sessionId` (`crypto.randomUUID()`), creates a new `McpServer` via `createWebBridgeMcpServer(deps)`, and binds it to a `StreamableHTTPServerTransport` stored in `Map<string, SessionEntry>`.
-  - Subsequent `POST`, `GET` (SSE notification stream), and `DELETE` requests look up the session by `mcp-session-id` (and verify the caller's authenticated `userId` / `deviceId` matches the session owner).
-  - Idle sessions expire after a configurable TTL (e.g., 30 minutes) and close cleanly.
+- **Use case:** Cloud-hosted AI clients connecting to the HTTPS MCP Gateway (see [REMOTE_ARCHITECTURE.md](file:///c:/Users/User/projects/webbrdige/docs/REMOTE_ARCHITECTURE.md)).
+- **Gateway Session Management (`StreamableHTTPServerTransport`):**
+  - Each `initialize` POST without an `mcp-session-id` header allocates a new `sessionId` (`crypto.randomUUID()`), instantiates a `StreamableHTTPServerTransport` at the Gateway stored in `Map<string, GatewaySession>`, and notifies the Local Companion over WSS to spawn a matching `McpServer` + `TunnelServerTransport` for that `sessionId`.
+  - Subsequent `POST`, `GET` (SSE notification stream), and `DELETE` requests look up the `StreamableHTTPServerTransport` by `mcp-session-id`, verify `(userId, deviceId)` ownership, and forward discrete JSON-RPC messages over WSS to the Companion.
+  - Responses and server-initiated notifications from the Companion are delivered via `transport.send(message, { relatedRequestId })` on the Gateway's `StreamableHTTPServerTransport`.
+  - Idle sessions expire after a configurable TTL (e.g., 30 minutes) and send a `session_close` control message to the Companion.
 
 ---
 

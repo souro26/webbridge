@@ -48,8 +48,39 @@ Direct inspection of the existing codebase reveals six concrete security limitat
 - **Local Secrets:** Store Gateway refresh tokens and Ed25519 private keys in OS credential storage (Windows Credential Manager / macOS Keychain / libsecret) with encrypted file fallback.
 
 ### E. Out-of-Band Authorization for Sensitive Browser Operations
-- **Never trust `confirmed: true` from the LLM alone** for destructive/financial/submission actions.
-- In v0.2, when `isSensitiveSubmission()` triggers (or on `browser_click` targeting `submit`/payment/account-change controls, or `browser_type` on sensitive domains), the extension must display a **Chrome notification or Side Panel confirmation prompt** requiring a real human click before executing, returning `CONFIRMATION_REQUIRED` with a pending action ID until approved.
+**The model must never be able to approve its own sensitive action by setting a boolean argument** (such as `confirmed: true` in v0.1).
+
+In v0.2, `browser_click`, `browser_type`, and future file/download tools must classify sensitive operations and enforce **out-of-band human confirmation** in the Chrome Extension UI (Side Panel / Chrome confirmation dialog) before execution:
+
+| Sensitive Category | Detection / Scope | Required Out-of-Band Control |
+| --- | --- | --- |
+| **Form submission** | `<button type="submit">`, `<input type="submit">`, `form.submit()`, or submit-labeled controls | Extension shows target URL + element label/text; blocks until user clicks **Approve** in Extension UI. |
+| **Financial operations** | Checkout/payment/transfer/billing controls or payment-related domains/forms | Mandatory Extension UI confirmation showing domain + action; no auto-approval. |
+| **Sending messages** | Send/post/publish/reply/email actions (e.g. `Send`, `Post`, `Publish`, `Reply`) | Extension UI confirmation showing recipient/target context if visible. |
+| **Account changes** | Password/2FA/email/API-key/billing/delete-account settings pages or controls | Extension UI confirmation; credential inputs remain hard-blocked (`SENSITIVE_FIELD_BLOCKED`). |
+| **File uploads** | `<input type="file">` interactions or file-picker triggers | Blocked from silent automation; requires explicit user confirmation & file selection. |
+| **Sensitive downloads** | Executable/archive/credential downloads or programmatic download triggers | Extension UI confirmation before initiating or proceeding. |
+| **Credential-related operations** | `input[type="password"]`, `autocomplete="current-password" \| "new-password" \| "one-time-code"`, `cc-*` fields | **Hard-blocked** (`SENSITIVE_FIELD_BLOCKED`) — never typed into or read by WebBridge. |
+
+When an action requires confirmation, the extension returns `CONFIRMATION_REQUIRED` with a short-lived `pendingActionId` and renders the prompt in the Extension UI; the action only executes after the user explicitly clicks **Approve** in Chrome.
+
+---
+
+## 2B. Privacy & Data-Flow Boundaries (Cloud vs. Local)
+
+"Local-first" in WebBridge means **primary persistence and browser control live on the user's machine**, **not** that zero data leaves the machine when using a cloud AI client. Data is handled across four distinct tiers:
+
+1. **Data stored locally (User's machine):**
+   - `~/.webbridge/webbridge.sqlite` (`user_profile`, `memories`, `examples`, `memory_events`).
+   - Browser tabs, cookies, and active DOM state inside Chrome.
+   - Local per-install bridge token and Ed25519 device private key.
+2. **Data temporarily processed by the Gateway (In-transit / Ephemeral):**
+   - MCP JSON-RPC tool requests and tool responses (which may contain retrieved memories, webpage text from `browser_get_page`, or screenshots from `browser_screenshot`) while transiting TLS 1.3 + WSS.
+   - Persistent Gateway state is limited to `userId`, `deviceId`, Ed25519 public keys, and pairing/revocation records — **never** memories or webpage content.
+3. **Data sent to the connected AI provider:**
+   - Any tool output returned to the AI client (`browser_get_page` text, `browser_screenshot` images, `get_relevant_context` memories, `get_style_examples` pairs) is transmitted to that AI provider's inference API/cloud as part of the model's context window.
+4. **Data retained by the AI provider:**
+   - Governed entirely by the **user's chosen AI provider's own privacy, logging, and retention policies** (e.g., Anthropic, OpenAI, Google, Moonshot). WebBridge cannot enforce zero-retention inside a third-party cloud AI provider.
 
 ### F. Rate Limiting & Session Isolation
 - **Gateway:** Per-`userId` and per-IP token-bucket rate limiting (e.g., 60 tool calls/min, max 1 MB request body, max 5 concurrent `mcp-session-id` sessions per device).
