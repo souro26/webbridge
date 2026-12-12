@@ -61,7 +61,11 @@ export function App() {
   };
 
   const effectiveServerPath = status.serverInfo?.serverEntryPath ?? serverPathInput;
-  const mcpSnippet = buildMcpClientConfigSnippet(effectiveServerPath, status.port);
+  const mcpSnippet = buildMcpClientConfigSnippet(
+    effectiveServerPath,
+    status.port,
+    status.serverInfo?.env,
+  );
 
   const handleCopySnippet = async () => {
     try {

@@ -13,7 +13,13 @@ import {
   UpdateMemoryInputSchema,
   WebBridgeError,
 } from '@webbridge/shared';
-import type { ServerConfig } from '../config.js';
+import {
+  DEFAULT_BRIDGE_PORT,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  getDefaultDbPath,
+  getDefaultTokenFilePath,
+  type ServerConfig,
+} from '../config.js';
 import type { Logger } from '../logger.js';
 import { registerBrowserTools, registerMemoryTools } from '../tools/index.js';
 import { LocalhostWebSocketTransport } from '../transport/index.js';
@@ -53,15 +59,57 @@ export function resolveServerEntryPath(): string {
   return path.resolve(currentDir, '../index.js');
 }
 
-export function formatMcpClientConfigSnippet(serverEntryPath: string, bridgePort: number): string {
+export interface McpClientConfigOptions {
+  bridgePort?: number;
+  tokenFilePath?: string;
+  dbPath?: string;
+  requestTimeoutMs?: number;
+}
+
+export function buildNonDefaultMcpEnv(
+  options: McpClientConfigOptions = {},
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (options.bridgePort !== undefined && options.bridgePort !== DEFAULT_BRIDGE_PORT) {
+    env.WEBBRIDGE_BRIDGE_PORT = String(options.bridgePort);
+  }
+  if (
+    options.tokenFilePath !== undefined &&
+    path.resolve(options.tokenFilePath) !== path.resolve(getDefaultTokenFilePath())
+  ) {
+    env.WEBBRIDGE_TOKEN_PATH = options.tokenFilePath;
+  }
+  if (
+    options.dbPath !== undefined &&
+    path.resolve(options.dbPath) !== path.resolve(getDefaultDbPath())
+  ) {
+    env.WEBBRIDGE_DB_PATH = options.dbPath;
+  }
+  if (
+    options.requestTimeoutMs !== undefined &&
+    options.requestTimeoutMs !== DEFAULT_REQUEST_TIMEOUT_MS
+  ) {
+    env.WEBBRIDGE_REQUEST_TIMEOUT_MS = String(options.requestTimeoutMs);
+  }
+  return env;
+}
+
+export function formatMcpClientConfigSnippet(
+  serverEntryPath: string,
+  options: McpClientConfigOptions | number = {},
+): string {
   const normalizedPath = serverEntryPath.replace(/\\/g, '/');
+  const resolvedOptions: McpClientConfigOptions =
+    typeof options === 'number' ? { bridgePort: options } : options;
+  const env = buildNonDefaultMcpEnv(resolvedOptions);
+
   return JSON.stringify(
     {
       mcpServers: {
         webbridge: {
           command: 'node',
           args: [normalizedPath],
-          ...(bridgePort !== 37412 ? { env: { WEBBRIDGE_BRIDGE_PORT: String(bridgePort) } } : {}),
+          ...(Object.keys(env).length > 0 ? { env } : {}),
         },
       },
     },
@@ -77,6 +125,13 @@ export async function startWebBridgeServer(
   const dbHandle = initializeDatabase(config.dbPath);
   const memoryRepository = new SqliteMemoryRepository(dbHandle.db);
 
+  const nonDefaultEnv = buildNonDefaultMcpEnv({
+    bridgePort: config.bridgePort,
+    tokenFilePath: config.tokenFilePath,
+    dbPath: config.dbPath,
+    requestTimeoutMs: config.requestTimeoutMs,
+  });
+
   const bridgeTransport = new LocalhostWebSocketTransport({
     host: config.bridgeHost,
     port: config.bridgePort,
@@ -86,6 +141,8 @@ export async function startWebBridgeServer(
       serverEntryPath: resolveServerEntryPath(),
       tokenFilePath: config.tokenFilePath,
       dbPath: config.dbPath,
+      requestTimeoutMs: config.requestTimeoutMs,
+      ...(Object.keys(nonDefaultEnv).length > 0 ? { env: nonDefaultEnv } : {}),
     },
   });
 

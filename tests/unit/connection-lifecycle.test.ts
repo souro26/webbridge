@@ -63,8 +63,18 @@ describe('connection lifecycle helpers', () => {
     expect(defaultSnippet.mcpServers.webbridge.env).toBeUndefined();
 
     const customSnippet = JSON.parse(
-      formatMcpClientConfigSnippet('/opt/webbridge/dist/index.js', 40000),
+      formatMcpClientConfigSnippet('/opt/webbridge/dist/index.js', {
+        bridgePort: 40000,
+        tokenFilePath: '/tmp/custom-token',
+        dbPath: '/tmp/custom.sqlite',
+        requestTimeoutMs: 25_000,
+      }),
     ) as typeof defaultSnippet;
-    expect(customSnippet.mcpServers.webbridge.env).toEqual({ WEBBRIDGE_BRIDGE_PORT: '40000' });
+    expect(customSnippet.mcpServers.webbridge.env).toEqual({
+      WEBBRIDGE_BRIDGE_PORT: '40000',
+      WEBBRIDGE_TOKEN_PATH: '/tmp/custom-token',
+      WEBBRIDGE_DB_PATH: '/tmp/custom.sqlite',
+      WEBBRIDGE_REQUEST_TIMEOUT_MS: '25000',
+    });
   });
 });

@@ -414,5 +414,20 @@ describe('LocalhostWebSocketTransport & BrowserController integration', () => {
     expect(clientRes.type).toBe('client_response');
     expect(clientRes.ok).toBe(true);
     expect((clientRes.payload as Record<string, unknown>).echoAction).toBe('memory_overview');
+
+    // 6. Heartbeat event is acknowledged by server
+    const hbPromise = nextJsonMessage(ws2);
+    ws2.send(
+      JSON.stringify({
+        type: 'event',
+        event: 'heartbeat',
+        payload: { seq: 1 },
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    const hbAck = await hbPromise;
+    expect(hbAck.type).toBe('event');
+    expect(hbAck.event).toBe('heartbeat');
+    expect((hbAck.payload as Record<string, unknown>).ack).toBe(true);
   });
 });

@@ -24,7 +24,12 @@ if (process.argv.includes('--setup')) {
       '2. Copy the token from the token file above and paste it into the WebBridge popup.',
       '3. Add this snippet to your MCP client config (e.g. Claude Desktop / Cursor):',
       '',
-      formatMcpClientConfigSnippet(entryPath, config.bridgePort),
+      formatMcpClientConfigSnippet(entryPath, {
+        bridgePort: config.bridgePort,
+        tokenFilePath: config.tokenFilePath,
+        dbPath: config.dbPath,
+        requestTimeoutMs: config.requestTimeoutMs,
+      }),
       '',
     ].join('\n'),
   );

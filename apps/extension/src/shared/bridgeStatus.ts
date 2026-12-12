@@ -51,15 +51,23 @@ export function getConnectionGuidance(status: BridgeStatus): string {
   }
 }
 
-export function buildMcpClientConfigSnippet(serverEntryPath: string, port: number): string {
+export function buildMcpClientConfigSnippet(
+  serverEntryPath: string,
+  port: number,
+  serverEnv?: Record<string, string>,
+): string {
   const normalized = serverEntryPath.trim().replace(/\\/g, '/');
+  const env: Record<string, string> = { ...(serverEnv ?? {}) };
+  if (port !== 37412 && !env.WEBBRIDGE_BRIDGE_PORT) {
+    env.WEBBRIDGE_BRIDGE_PORT = String(port);
+  }
   return JSON.stringify(
     {
       mcpServers: {
         webbridge: {
           command: 'node',
           args: [normalized || 'C:/path/to/webbridge/apps/mcp-server/dist/index.js'],
-          ...(port !== 37412 ? { env: { WEBBRIDGE_BRIDGE_PORT: String(port) } } : {}),
+          ...(Object.keys(env).length > 0 ? { env } : {}),
         },
       },
     },

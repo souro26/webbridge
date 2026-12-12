@@ -1,5 +1,4 @@
 import {
-  BridgeWireMessageSchema,
   BrowserClickInputSchema,
   BrowserGetPageInputSchema,
   BrowserGetTabsInputSchema,
@@ -9,42 +8,21 @@ import {
   BrowserScreenshotInputSchema,
   BrowserTypeInputSchema,
   ClientMemoryActionSchema,
-  type BridgeConnectionState,
   type BridgeRequestMessage,
   type BridgeResponseMessage,
-  type BridgeServerInfo,
-  type BridgeStatus,
-  type ClientMemoryAction,
-  type ClientResponseMessage,
   type ErrorCode,
   type TabInfo,
   type WindowInfo,
 } from '@webbridge/shared';
-import { calculateBackoffMs } from './connectionState';
+import {
+  BridgeConnectionManager,
+  type BridgeSettings,
+  type SocketLike,
+} from './connectionManager';
 
 const DEFAULT_PORT = 37412;
 const NAVIGATION_WAIT_MS = 10_000;
 const KEEPALIVE_ALARM_NAME = 'webbridge_bridge_keepalive';
-
-let socket: WebSocket | null = null;
-let connectionState: BridgeConnectionState = 'not_configured';
-let reconnectAttempt = 0;
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let nextRetryInMs: number | undefined;
-let lastError: string | undefined;
-let serverInfo: BridgeServerInfo | undefined;
-let currentPort = DEFAULT_PORT;
-let hasToken = false;
-
-const pendingClientRequests = new Map<
-  string,
-  { resolve: (res: ClientResponseMessage) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
->();
-
-interface BridgeSettings {
-  port: number;
-  token: string | null;
-}
 
 async function getSettings(): Promise<BridgeSettings> {
   const stored = await chrome.storage.local.get(['bridgePort', 'bridgeToken']);
@@ -59,7 +37,7 @@ async function getSettings(): Promise<BridgeSettings> {
   };
 }
 
-function sendSuccess(ws: WebSocket, req: BridgeRequestMessage, payload: unknown): void {
+function sendSuccess(ws: SocketLike, req: BridgeRequestMessage, payload: unknown): void {
   const response: BridgeResponseMessage = {
     type: 'response',
     requestId: req.requestId,
@@ -74,7 +52,7 @@ function sendSuccess(ws: WebSocket, req: BridgeRequestMessage, payload: unknown)
 }
 
 function sendError(
-  ws: WebSocket,
+  ws: SocketLike,
   req: BridgeRequestMessage,
   code: ErrorCode,
   message: string,
@@ -555,239 +533,45 @@ async function handleBridgeRequest(ws: WebSocket, req: BridgeRequestMessage): Pr
   }
 }
 
-function buildBridgeStatus(): BridgeStatus {
-  const connected = socket !== null && socket.readyState === WebSocket.OPEN;
-  const authenticated = connectionState === 'connected';
-  return {
-    state: connectionState,
-    connected,
-    authenticated,
-    missingToken: !hasToken,
-    port: currentPort,
-    reconnectAttempt,
-    ...(nextRetryInMs !== undefined ? { nextRetryInMs } : {}),
-    ...(lastError ? { lastError } : {}),
-    ...(serverInfo ? { serverInfo } : {}),
-  };
-}
-
-function broadcastStatus(): void {
-  chrome.runtime.sendMessage({ type: 'bridge_status_changed', status: buildBridgeStatus() }).catch(() => {
-    // Popup or sidepanel may not be open; ignore.
-  });
-}
-
-function setConnectionState(
-  next: BridgeConnectionState,
-  options?: { error?: string; retryInMs?: number },
-): void {
-  connectionState = next;
-  lastError = options?.error;
-  nextRetryInMs = options?.retryInMs;
-  broadcastStatus();
-}
-
-function clearReconnectTimer(): void {
-  if (reconnectTimer !== null) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-}
-
-function scheduleReconnect(): void {
-  if (
-    reconnectTimer !== null ||
-    connectionState === 'not_configured' ||
-    connectionState === 'authentication_failed'
-  ) {
-    return;
-  }
-
-  const delay = calculateBackoffMs(reconnectAttempt);
-  reconnectAttempt += 1;
-  setConnectionState(connectionState === 'connected' ? 'reconnecting' : 'server_unavailable', {
-    error: lastError,
-    retryInMs: delay,
-  });
-
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    nextRetryInMs = undefined;
-    void connectBridge();
-  }, delay);
-}
-
-async function connectBridge(): Promise<void> {
-  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
-    return;
-  }
-
-  const { port, token } = await getSettings();
-  currentPort = port;
-  hasToken = token !== null;
-
-  if (!token) {
-    clearReconnectTimer();
-    reconnectAttempt = 0;
-    setConnectionState('not_configured');
-    return;
-  }
-
-  setConnectionState(reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
-
-  const ws = new WebSocket(`ws://127.0.0.1:${port}`);
-  socket = ws;
-
-  ws.addEventListener('open', () => {
-    setConnectionState('authenticating');
-    ws.send(
-      JSON.stringify({
-        type: 'auth_hello',
-        requestId: crypto.randomUUID(),
-        token,
-        clientVersion: chrome.runtime.getManifest().version,
-        timestamp: new Date().toISOString(),
-      }),
-    );
-  });
-
-  ws.addEventListener('message', (event) => {
-    let json: unknown;
-    try {
-      json = JSON.parse(String(event.data));
-    } catch {
-      return;
-    }
-
-    const parsed = BridgeWireMessageSchema.safeParse(json);
-    if (!parsed.success) return;
-
-    const msg = parsed.data;
-    if (msg.type === 'auth_ack') {
-      if (msg.authenticated) {
-        reconnectAttempt = 0;
-        serverInfo = msg.serverInfo;
-        setConnectionState('connected');
-        chrome.alarms?.create(KEEPALIVE_ALARM_NAME, { periodInMinutes: 0.5 });
-        ws.send(
-          JSON.stringify({
-            type: 'event',
-            event: 'extension_ready',
-            payload: {},
-            timestamp: new Date().toISOString(),
-          }),
-        );
-      } else {
-        clearReconnectTimer();
-        setConnectionState('authentication_failed', {
-          error: msg.error?.message ?? 'Bridge authentication failed',
-        });
-        ws.close();
-      }
-      return;
-    }
-
-    if (msg.type === 'client_response') {
-      const pending = pendingClientRequests.get(msg.requestId);
-      if (!pending) return;
-      clearTimeout(pending.timer);
-      pendingClientRequests.delete(msg.requestId);
-      pending.resolve(msg);
-      return;
-    }
-
-    if (msg.type === 'request' && connectionState === 'connected') {
-      void handleBridgeRequest(ws, msg);
-    }
-  });
-
-  ws.addEventListener('close', () => {
-    const wasConnected = connectionState === 'connected';
-    if (socket === ws) {
-      socket = null;
-    }
-    for (const [id, pending] of pendingClientRequests.entries()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Bridge disconnected'));
-      pendingClientRequests.delete(id);
-    }
-
-    if (connectionState === 'authentication_failed' || connectionState === 'not_configured') {
-      return;
-    }
-
-    if (wasConnected) {
-      lastError = 'Local MCP server disconnected. Attempting to reconnect...';
-      setConnectionState('reconnecting', { error: lastError });
-    } else {
-      lastError = `Unable to reach local MCP server on 127.0.0.1:${currentPort}`;
-    }
-    scheduleReconnect();
-  });
-
-  ws.addEventListener('error', () => {
-    ws.close();
-  });
-}
-
-async function forwardClientRequest(
-  action: ClientMemoryAction,
-  payload: Record<string, unknown>,
-): Promise<ClientResponseMessage> {
-  if (!socket || socket.readyState !== WebSocket.OPEN || connectionState !== 'connected') {
-    throw new Error('Bridge is not connected and authenticated');
-  }
-
-  const requestId = crypto.randomUUID();
-  return new Promise<ClientResponseMessage>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pendingClientRequests.delete(requestId);
-      reject(new Error(`Memory bridge request ${action} timed out`));
-    }, 10_000);
-
-    pendingClientRequests.set(requestId, { resolve, reject, timer });
-
-    socket!.send(
-      JSON.stringify({
-        type: 'client_request',
-        requestId,
-        action,
-        payload,
-        timestamp: new Date().toISOString(),
-      }),
-    );
-  });
-}
+const connectionManager = new BridgeConnectionManager({
+  getSettings,
+  createSocket: (url) => new WebSocket(url),
+  getClientVersion: () => chrome.runtime.getManifest().version,
+  onStatusChange: (status) => {
+    chrome.runtime.sendMessage({ type: 'bridge_status_changed', status }).catch(() => {
+      // Popup or sidepanel may not be open; ignore.
+    });
+  },
+  onBridgeRequest: handleBridgeRequest,
+  scheduleKeepaliveAlarm: () => {
+    chrome.alarms?.create(KEEPALIVE_ALARM_NAME, { periodInMinutes: 0.5 });
+  },
+  clearKeepaliveAlarm: () => {
+    void chrome.alarms?.clear(KEEPALIVE_ALARM_NAME);
+  },
+});
 
 chrome.runtime.onInstalled.addListener(() => {
-  void connectBridge();
+  void connectionManager.connect();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  void connectBridge();
+  void connectionManager.connect();
+});
+
+chrome.runtime.onSuspend?.addListener(() => {
+  connectionManager.dispose();
 });
 
 chrome.alarms?.onAlarm.addListener((alarm) => {
-  if (
-    alarm.name === KEEPALIVE_ALARM_NAME &&
-    connectionState !== 'connected' &&
-    connectionState !== 'not_configured' &&
-    connectionState !== 'authentication_failed'
-  ) {
-    void connectBridge();
+  if (alarm.name === KEEPALIVE_ALARM_NAME) {
+    connectionManager.onKeepaliveAlarm();
   }
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendReply) => {
   if (message?.type === 'get_bridge_status') {
-    void getSettings().then((settings) => {
-      currentPort = settings.port;
-      hasToken = settings.token !== null;
-      if (!hasToken && connectionState !== 'not_configured') {
-        connectionState = 'not_configured';
-      }
-      sendReply(buildBridgeStatus());
-    });
+    void connectionManager.refreshStatus().then((status) => sendReply(status));
     return true;
   }
 
@@ -795,30 +579,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendReply) => {
     const port = typeof message.port === 'number' ? message.port : DEFAULT_PORT;
     const token = typeof message.token === 'string' ? message.token.trim() : '';
     void chrome.storage.local.set({ bridgePort: port, bridgeToken: token }).then(() => {
-      clearReconnectTimer();
-      reconnectAttempt = 0;
-      lastError = undefined;
-      if (connectionState === 'authentication_failed') {
-        connectionState = 'connecting';
-      }
-      socket?.close();
-      socket = null;
-      void connectBridge();
+      void connectionManager.reconnectNow();
       sendReply({ ok: true });
     });
     return true;
   }
 
   if (message?.type === 'reconnect_bridge') {
-    clearReconnectTimer();
-    reconnectAttempt = 0;
-    lastError = undefined;
-    if (connectionState === 'authentication_failed') {
-      connectionState = 'connecting';
-    }
-    socket?.close();
-    socket = null;
-    void connectBridge();
+    void connectionManager.reconnectNow();
     sendReply({ reconnecting: true });
     return true;
   }
@@ -829,10 +597,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendReply) => {
       sendReply({ ok: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid memory action' } });
       return true;
     }
-    void forwardClientRequest(
-      parsedAction.data,
-      (message.payload as Record<string, unknown>) ?? {},
-    )
+    void connectionManager
+      .forwardClientRequest(parsedAction.data, (message.payload as Record<string, unknown>) ?? {})
       .then((res) => sendReply(res))
       .catch((err) =>
         sendReply({
@@ -849,4 +615,4 @@ chrome.runtime.onMessage.addListener((message, _sender, sendReply) => {
   return false;
 });
 
-void connectBridge();
+void connectionManager.connect();

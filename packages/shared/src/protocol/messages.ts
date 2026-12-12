@@ -54,6 +54,8 @@ export const AuthAckMessageSchema = z.object({
       serverEntryPath: z.string().optional(),
       tokenFilePath: z.string().optional(),
       dbPath: z.string().optional(),
+      requestTimeoutMs: z.number().int().positive().optional(),
+      env: z.record(z.string()).optional(),
     })
     .optional(),
   timestamp: z.string().datetime(),

@@ -347,6 +347,19 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
       }
 
       if (msg.type === 'event') {
+        if (msg.event === 'heartbeat') {
+          if (socket.readyState === 1) {
+            socket.send(
+              JSON.stringify({
+                type: 'event',
+                event: 'heartbeat',
+                payload: { ack: true, ...msg.payload },
+                timestamp: new Date().toISOString(),
+              }),
+            );
+          }
+          return;
+        }
         for (const handler of this.eventHandlers) {
           handler(msg);
         }

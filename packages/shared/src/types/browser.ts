@@ -11,6 +11,8 @@ export interface BridgeServerInfo {
   serverEntryPath?: string;
   tokenFilePath?: string;
   dbPath?: string;
+  requestTimeoutMs?: number;
+  env?: Record<string, string>;
 }
 
 export interface BridgeStatus {

@@ -91,7 +91,7 @@ test('first-run setup, auth failure recovery, server restart reconnection, and e
     await expect(popupPage.getByText('Authentication failed')).toBeVisible({ timeout: 5000 });
     await expect(sidepanelPage.getByText('Authentication failed')).toBeVisible({ timeout: 5000 });
 
-    // 4. Recover with valid token -> both popup & sidepanel show "Connected" + actual server path
+    // 4. Recover with valid token -> both popup & sidepanel show "Connected" + actual server path & custom env
     await popupPage.locator('input[type="password"]').fill(bridgeToken);
     await popupPage.getByRole('button', { name: 'Save & Connect' }).click();
     await expect(popupPage.getByText('Connected', { exact: true })).toBeVisible({ timeout: 5000 });
@@ -99,6 +99,8 @@ test('first-run setup, auth failure recovery, server restart reconnection, and e
       timeout: 5000,
     });
     await expect(popupPage.getByTestId('mcp-config-snippet')).toContainText('apps/mcp-server/dist/index.js');
+    await expect(popupPage.getByTestId('mcp-config-snippet')).toContainText('WEBBRIDGE_DB_PATH');
+    await expect(popupPage.getByTestId('mcp-config-snippet')).not.toContainText(bridgeToken);
 
     const tabs1 = await mcpClient.callTool({ name: 'browser_get_tabs', arguments: {} });
     expect(tabs1.isError).toBeFalsy();

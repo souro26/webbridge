@@ -146,25 +146,31 @@ describe('Live MCP Server over stdio', () => {
     expect(secondExitCode).toBe(1);
   }, 20_000);
 
-  it('prints setup snippet and paths via --setup without exposing secret token', async () => {
+  it('prints setup snippet with custom env vars via --setup without exposing secret token', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-setup-test-'));
     tempDirs.push(dir);
     const serverEntry = path.resolve(process.cwd(), 'apps/mcp-server/dist/index.js');
     const secretToken = 'super-secret-do-not-print-token-123456';
+    const customDb = path.join(dir, 'custom.sqlite');
+    const customTokenPath = path.join(dir, 'custom-token');
 
     const { stdout } = await execFileAsync(process.execPath, [serverEntry, '--setup'], {
       env: {
         ...process.env,
-        WEBBRIDGE_DB_PATH: path.join(dir, 'setup.sqlite'),
-        WEBBRIDGE_TOKEN_PATH: path.join(dir, 'bridge-token'),
+        WEBBRIDGE_DB_PATH: customDb,
+        WEBBRIDGE_TOKEN_PATH: customTokenPath,
         WEBBRIDGE_BRIDGE_TOKEN: secretToken,
         WEBBRIDGE_BRIDGE_PORT: '38111',
+        WEBBRIDGE_REQUEST_TIMEOUT_MS: '25000',
       },
     });
 
     expect(stdout).toContain('WebBridge Local MCP Setup');
     expect(stdout).toContain('"mcpServers"');
-    expect(stdout).toContain('38111');
+    expect(stdout).toContain('"WEBBRIDGE_BRIDGE_PORT": "38111"');
+    expect(stdout).toContain('"WEBBRIDGE_TOKEN_PATH"');
+    expect(stdout).toContain('"WEBBRIDGE_DB_PATH"');
+    expect(stdout).toContain('"WEBBRIDGE_REQUEST_TIMEOUT_MS": "25000"');
     expect(stdout).not.toContain(secretToken);
   });
 });
