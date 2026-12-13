@@ -18,12 +18,20 @@ export function getDefaultTokenFilePath(): string {
   return path.join(getDefaultBaseDir(), 'bridge-token');
 }
 
+export function getDefaultIpcPath(port = DEFAULT_BRIDGE_PORT): string {
+  if (process.platform === 'win32') {
+    return `\\\\.\\pipe\\webbridge-mcp-${port}`;
+  }
+  return path.join(getDefaultBaseDir(), `companion-${port}.sock`);
+}
+
 export interface ServerConfig {
   bridgeHost: string;
   bridgePort: number;
   bridgeAuthToken: string;
   tokenFilePath: string;
   dbPath: string;
+  ipcPath: string;
   requestTimeoutMs: number;
 }
 
@@ -53,13 +61,16 @@ export function loadConfig(): ServerConfig {
     process.env.WEBBRIDGE_REQUEST_TIMEOUT_MS ?? String(DEFAULT_REQUEST_TIMEOUT_MS),
   );
 
+  const resolvedPort = Number.isFinite(port) && port > 0 ? port : DEFAULT_BRIDGE_PORT;
+
   return {
     // Always bind to loopback interface only.
     bridgeHost: '127.0.0.1',
-    bridgePort: Number.isFinite(port) && port > 0 ? port : DEFAULT_BRIDGE_PORT,
+    bridgePort: resolvedPort,
     bridgeAuthToken: resolveOrCreateBridgeToken(tokenFilePath),
     tokenFilePath,
     dbPath: process.env.WEBBRIDGE_DB_PATH ?? getDefaultDbPath(),
+    ipcPath: process.env.WEBBRIDGE_IPC_PATH ?? getDefaultIpcPath(resolvedPort),
     requestTimeoutMs:
       Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_REQUEST_TIMEOUT_MS,
   };

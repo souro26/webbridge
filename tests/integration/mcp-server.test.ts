@@ -130,14 +130,18 @@ describe('Live MCP Server over stdio', () => {
     };
     expect(errPayload.code).toBe('TRANSPORT_DISCONNECTED');
 
-    // Second MCP server instance attempting to bind the same port exits cleanly with code 1
+    // Second MCP daemon instance attempting to bind the same port exits cleanly with code 1
     const secondExitCode = await new Promise<number | null>((resolve) => {
-      const child = spawn(process.execPath, [serverEntry], {
+      const child = spawn(process.execPath, [serverEntry, '--daemon'], {
         env: {
           ...process.env,
           WEBBRIDGE_DB_PATH: path.join(dir, 'second.sqlite'),
           WEBBRIDGE_BRIDGE_PORT: String(port),
           WEBBRIDGE_BRIDGE_TOKEN: 'mcp-test-token-123456',
+          WEBBRIDGE_IPC_PATH:
+            process.platform === 'win32'
+              ? `\\\\.\\pipe\\webbridge-conflict-${port}`
+              : path.join(dir, 'conflict.sock'),
         },
         stdio: ['ignore', 'ignore', 'pipe'],
       });

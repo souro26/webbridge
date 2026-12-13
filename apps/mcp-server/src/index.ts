@@ -37,10 +37,11 @@ if (process.argv.includes('--setup')) {
 }
 
 const logger = createLogger('mcp-server');
+const daemonOnly = process.argv.includes('--daemon') || process.argv.includes('--companion');
 
 let runtime: Awaited<ReturnType<typeof startWebBridgeServer>>;
 try {
-  runtime = await startWebBridgeServer(config, logger);
+  runtime = await startWebBridgeServer(config, logger, { daemonOnly });
 } catch (err) {
   const structured =
     err instanceof WebBridgeError

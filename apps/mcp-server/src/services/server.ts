@@ -1,3 +1,4 @@
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -22,7 +23,11 @@ import {
 } from '../config.js';
 import type { Logger } from '../logger.js';
 import { registerBrowserTools, registerMemoryTools } from '../tools/index.js';
-import { LocalhostWebSocketTransport } from '../transport/index.js';
+import {
+  LocalhostWebSocketTransport,
+  LocalIpcServer,
+  probeLocalIpc,
+} from '../transport/index.js';
 
 export interface WebBridgeMcpDeps {
   browserController: BrowserController;
@@ -34,7 +39,13 @@ export interface WebBridgeMcpDeps {
 }
 
 export interface WebBridgeRuntime {
+  mode: 'standalone' | 'daemon' | 'proxy';
   stop(): Promise<void>;
+}
+
+export interface StartWebBridgeServerOptions {
+  daemonOnly?: boolean;
+  enableIpc?: boolean;
 }
 
 /**
@@ -118,10 +129,68 @@ export function formatMcpClientConfigSnippet(
   );
 }
 
+async function startStdioProxy(ipcPath: string, logger: Logger): Promise<WebBridgeRuntime> {
+  const socket = await new Promise<net.Socket>((resolve, reject) => {
+    const sock = net.connect(ipcPath);
+    sock.once('connect', () => resolve(sock));
+    sock.once('error', (err) => reject(err));
+  });
+
+  logger.info('Connected as stdio proxy to running WebBridge Companion Daemon', { ipcPath });
+
+  const onStdinData = (chunk: Buffer) => {
+    if (!socket.destroyed) {
+      socket.write(chunk);
+    }
+  };
+  const onStdinEnd = () => {
+    if (!socket.destroyed) {
+      socket.end();
+    }
+  };
+  const onSocketData = (chunk: Buffer) => {
+    process.stdout.write(chunk);
+  };
+  const onSocketClose = () => {
+    process.stdin.off('data', onStdinData);
+    process.stdin.off('end', onStdinEnd);
+    process.exit(0);
+  };
+
+  process.stdin.on('data', onStdinData);
+  process.stdin.on('end', onStdinEnd);
+  socket.on('data', onSocketData);
+  socket.on('close', onSocketClose);
+
+  return {
+    mode: 'proxy',
+    async stop() {
+      process.stdin.off('data', onStdinData);
+      process.stdin.off('end', onStdinEnd);
+      socket.off('data', onSocketData);
+      socket.off('close', onSocketClose);
+      if (!socket.destroyed) {
+        socket.end();
+      }
+      logger.info('WebBridge stdio proxy stopped');
+    },
+  };
+}
+
 export async function startWebBridgeServer(
   config: ServerConfig,
   logger: Logger,
+  options: StartWebBridgeServerOptions = {},
 ): Promise<WebBridgeRuntime> {
+  const enableIpc = options.enableIpc !== false;
+  const daemonOnly = options.daemonOnly === true;
+
+  // If running in stdio mode and a Companion Daemon is already listening on ipcPath,
+  // attach as a thin stdio-to-IPC proxy so SQLite and 127.0.0.1:port remain single-owner.
+  if (!daemonOnly && enableIpc && (await probeLocalIpc(config.ipcPath))) {
+    return startStdioProxy(config.ipcPath, logger);
+  }
+
   const dbHandle = initializeDatabase(config.dbPath);
   const memoryRepository = new SqliteMemoryRepository(dbHandle.db);
 
@@ -182,18 +251,43 @@ export async function startWebBridgeServer(
     config.requestTimeoutMs,
   );
 
-  const mcpServer = createWebBridgeMcpServer({
-    browserController,
-    memoryRepository,
-  });
+  let ipcServer: LocalIpcServer | null = null;
+  if (enableIpc) {
+    ipcServer = new LocalIpcServer({
+      ipcPath: config.ipcPath,
+      createSessionServer: () =>
+        createWebBridgeMcpServer({
+          browserController,
+          memoryRepository,
+        }),
+      logger,
+    });
+    await ipcServer.start();
+  }
 
-  const stdioTransport = new StdioServerTransport();
-  await mcpServer.connect(stdioTransport);
-  logger.info('WebBridge MCP server connected via stdio');
+  let stdioMcpServer: McpServer | null = null;
+  if (!daemonOnly) {
+    stdioMcpServer = createWebBridgeMcpServer({
+      browserController,
+      memoryRepository,
+    });
+
+    const stdioTransport = new StdioServerTransport();
+    await stdioMcpServer.connect(stdioTransport);
+    logger.info('WebBridge MCP server connected via stdio');
+  } else {
+    logger.info('WebBridge Companion Daemon running', { ipcPath: config.ipcPath });
+  }
 
   return {
+    mode: daemonOnly ? 'daemon' : 'standalone',
     async stop() {
-      await mcpServer.close();
+      if (stdioMcpServer) {
+        await stdioMcpServer.close();
+      }
+      if (ipcServer) {
+        await ipcServer.stop();
+      }
       await bridgeTransport.stop();
       dbHandle.close();
       logger.info('WebBridge MCP server stopped');
