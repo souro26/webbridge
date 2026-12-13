@@ -197,9 +197,7 @@ async function resolveTargetTab(tabId?: number): Promise<chrome.tabs.Tab | null>
     }
   }
   const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (active[0]) return active[0];
-  const anyActive = await chrome.tabs.query({ active: true });
-  return anyActive[0] ?? null;
+  return active[0] ?? null;
 }
 
 function waitForTabComplete(tabId: number, timeoutMs: number): Promise<chrome.tabs.Tab> {
@@ -297,11 +295,11 @@ async function handleGetTabs(ws: WebSocket, req: BridgeRequestMessage): Promise<
   await loadSitePermissions();
   let chromeTabs: chrome.tabs.Tab[];
   if (scope === 'active') {
-    const activeInFocused = await chrome.tabs.query({
+    // Fail closed: only inspect the active tab in the specified or last-focused window, never all windows.
+    chromeTabs = await chrome.tabs.query({
       active: true,
       ...(windowId !== undefined ? { windowId } : { lastFocusedWindow: true }),
     });
-    chromeTabs = activeInFocused.length > 0 ? activeInFocused : await chrome.tabs.query({ active: true });
   } else {
     const queryInfo: chrome.tabs.QueryInfo =
       windowId !== undefined ? { windowId } : {};

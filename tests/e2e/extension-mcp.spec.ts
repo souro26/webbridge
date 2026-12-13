@@ -539,6 +539,16 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     expect(activeTabsPayload.tabs[0]?.id).toBe(activePermittedTabId);
     expect(activeTabsPayload.tabs[0]?.url).toBeUndefined();
 
+    // Active scope with a non-matching windowId must fail closed ([]), never fall back to all windows
+    const emptyWindowActiveRes = await mcpClient.callTool({
+      name: 'browser_get_tabs',
+      arguments: { scope: 'active', windowId: 999_999 },
+    });
+    const emptyWindowActivePayload = JSON.parse(
+      (emptyWindowActiveRes.content[0] as { text: string }).text,
+    ) as { tabs: unknown[] };
+    expect(emptyWindowActivePayload.tabs).toEqual([]);
+
     // Query scope returns only matching permitted tabs (never blocked tabs)
     const queryTabsRes = await mcpClient.callTool({
       name: 'browser_get_tabs',
