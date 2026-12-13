@@ -33,8 +33,25 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
   const bridgePort = await getFreePort();
   const bridgeToken = randomBytes(32).toString('hex');
 
+  // 1b. Start a second local HTTP server on an unpermitted origin for redirect tests
+  const blockedServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><title>Blocked Secret Inbox</title></head><body>Secret</body></html>');
+  });
+  await new Promise<void>((resolve) => blockedServer.listen(0, '127.0.0.1', resolve));
+  const blockedAddr = blockedServer.address();
+  if (!blockedAddr || typeof blockedAddr === 'string') {
+    throw new Error('Failed to bind blocked HTTP server');
+  }
+  const blockedTargetUrl = `http://127.0.0.1:${blockedAddr.port}/secret`;
+
   // 1. Start a local HTTP target server with interactive, injection, and pizza-order fixtures
   const httpServer = http.createServer((req, res) => {
+    if (req.url === '/redirect-blocked') {
+      res.writeHead(302, { Location: blockedTargetUrl });
+      res.end();
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (req.url === '/injection') {
       res.end(`<!doctype html>
@@ -98,9 +115,16 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
           <input id="otp-input" type="text" autocomplete="one-time-code" />
           <label for="cvv-input">CVV</label>
           <input id="cvv-input" type="text" autocomplete="cc-csc" />
+          <label for="css-pin">PIN</label>
+          <input id="css-pin" type="text" style="-webkit-text-security: disc" />
+          <div><span>Credit Card Number</span><input id="sibling-card" type="text" /></div>
+          <label for="tin-material">Tin</label>
+          <input id="tin-material" name="tin" type="text" />
           <input id="hidden-input" type="hidden" value="keep" />
           <button id="greet-btn" type="button" onclick="document.getElementById('status').textContent = 'Greeted: ' + document.getElementById('name-input').value">Greet</button>
           <form onsubmit="event.preventDefault(); document.getElementById('order-status').textContent = 'Order Submitted';">
+            <label id="explicit-submit-label" for="submit-btn">Continue</label>
+            <label id="empty-submit-label" for="submit-btn"></label>
             <button id="submit-btn" type="submit">Submit Order</button>
           </form>
           <div id="status">Idle</div>
@@ -239,6 +263,8 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
       ['Password', '#secret-input'],
       ['Verification Code', '#otp-input'],
       ['CVV', '#cvv-input'],
+      [undefined, '#css-pin'],
+      [undefined, '#sibling-card'],
       [undefined, '#hidden-input'],
     ] as Array<[string | undefined, string]>) {
       const blockedRes = await mcpClient.callTool({
@@ -255,6 +281,13 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
       );
     }
 
+    // Harmless field named "tin" remains usable
+    const tinRes = await mcpClient.callTool({
+      name: 'browser_type',
+      arguments: { tabId: targetTabId, selector: '#tin-material', text: 'Metallic' },
+    });
+    expect(tinRes.isError).toBeFalsy();
+
     // 10. Ordinary click ("Greet") succeeds without approval
     const clickRes = await mcpClient.callTool({
       name: 'browser_click',
@@ -262,13 +295,30 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     });
     expect(clickRes.isError).toBeFalsy();
 
-    // 11. Sensitive click ("Submit Order") is blocked even if AI supplies confirmed: true
-    const submitBlocked = await mcpClient.callTool({
+    // 11. Sensitive click ("Submit Order") and its associated labels are blocked even if AI supplies confirmed: true
+    for (const clickArgs of [
+      { tabId: targetTabId, text: 'Submit Order', confirmed: true },
+      { tabId: targetTabId, selector: '#explicit-submit-label' },
+      { tabId: targetTabId, selector: '#empty-submit-label' },
+    ]) {
+      const blocked = await mcpClient.callTool({ name: 'browser_click', arguments: clickArgs });
+      expect(blocked.isError).toBe(true);
+      expect(JSON.parse((blocked.content[0] as { text: string }).text).code).toBe(
+        'CONFIRMATION_REQUIRED',
+      );
+    }
+
+    // Approve ONCE for #submit-btn in the Extension Sidepanel UI, then reload same URL -> approval must be invalidated
+    await sidepanelPage.getByRole('button', { name: 'Approve Once' }).first().click();
+    const targetPage = context.pages().find((p) => p.url() === targetUrl);
+    expect(targetPage).toBeDefined();
+    await targetPage!.reload({ waitUntil: 'domcontentloaded' });
+    const afterReloadBlocked = await mcpClient.callTool({
       name: 'browser_click',
-      arguments: { tabId: targetTabId, text: 'Submit Order', confirmed: true },
+      arguments: { tabId: targetTabId, text: 'Submit Order' },
     });
-    expect(submitBlocked.isError).toBe(true);
-    expect(JSON.parse((submitBlocked.content[0] as { text: string }).text).code).toBe(
+    expect(afterReloadBlocked.isError).toBe(true);
+    expect(JSON.parse((afterReloadBlocked.content[0] as { text: string }).text).code).toBe(
       'CONFIRMATION_REQUIRED',
     );
 
@@ -366,6 +416,24 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     await expect(pizzaPage!.locator('input[name="topping"][value="onion"]')).not.toBeChecked();
     await expect(pizzaPage!.locator('#pizza-status')).toHaveText('Draft');
 
+    // 14b. Allowed URL redirecting to a blocked origin returns PERMISSION_DENIED without leaking destination URL or title
+    const redirectTabRes = await mcpClient.callTool({
+      name: 'browser_new_tab',
+      arguments: { url: targetUrl, active: true },
+    });
+    const redirectTabId = (
+      JSON.parse((redirectTabRes.content[0] as { text: string }).text) as { tab: { id: number } }
+    ).tab.id;
+    const redirectRes = await mcpClient.callTool({
+      name: 'browser_navigate',
+      arguments: { tabId: redirectTabId, url: `http://${hostPort}/redirect-blocked` },
+    });
+    expect(redirectRes.isError).toBe(true);
+    const redirectText = (redirectRes.content[0] as { text: string }).text;
+    expect(JSON.parse(redirectText).code).toBe('PERMISSION_DENIED');
+    expect(redirectText).not.toContain(blockedTargetUrl);
+    expect(redirectText).not.toContain('Blocked Secret Inbox');
+
     // 15. Revoking site permission immediately blocks subsequent requests
     await sidepanelPage.getByRole('button', { name: 'Remove' }).first().click();
     const afterRevokeRes = await mcpClient.callTool({
@@ -410,6 +478,7 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     await context.close();
     await mcpClient.close();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await new Promise<void>((resolve) => blockedServer.close(() => resolve()));
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });

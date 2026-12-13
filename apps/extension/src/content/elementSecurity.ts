@@ -37,7 +37,19 @@ const SENSITIVE_ACTION_RULES: Array<{ pattern: RegExp; consequence: string }> = 
   },
 ];
 
-export function classifySensitiveClickTarget(el: Element): SensitiveActionClassification {
+export function classifySensitiveClickTarget(
+  el: Element,
+  visited: Set<Element> = new Set(),
+): SensitiveActionClassification {
+  if (visited.has(el)) {
+    return {
+      sensitive: false,
+      consequences: [],
+      targetDescription: `<${el.tagName.toLowerCase()}>`,
+    };
+  }
+  visited.add(el);
+
   const tag = el.tagName.toLowerCase();
   const type =
     el instanceof HTMLButtonElement || el instanceof HTMLInputElement
@@ -72,11 +84,23 @@ export function classifySensitiveClickTarget(el: Element): SensitiveActionClassi
     }
   }
 
-  // If it's a form submit button with no explicit keyword, still require approval because it submits a form.
-  // If it's a non-submit control inside a form (e.g. type="button" like "Greet", "Preview", "Toggle"), only flag if keyword matched.
+  let controlDescription: string | undefined;
+  if (el instanceof HTMLLabelElement && el.control) {
+    const controlClassification = classifySensitiveClickTarget(el.control, visited);
+    for (const c of controlClassification.consequences) {
+      if (!consequences.includes(c)) {
+        consequences.push(c);
+      }
+    }
+    if (controlClassification.sensitive) {
+      controlDescription = controlClassification.targetDescription;
+    }
+  }
+
   const sensitive = consequences.length > 0;
   const label = text || ariaLabel || value || title || name || tag;
-  const targetDescription = `<${tag}${type ? ` type="${type}"` : ''}> "${label.slice(0, 80)}"`;
+  const baseDesc = `<${tag}${type ? ` type="${type}"` : ''}> "${label.slice(0, 80)}"`;
+  const targetDescription = controlDescription ? `${baseDesc} -> ${controlDescription}` : baseDesc;
 
   return {
     sensitive,
@@ -107,6 +131,20 @@ function getFieldMetadataString(el: Element): string {
     for (const refId of ariaLabelledBy.split(/\s+/)) {
       const refEl = document.getElementById(refId);
       if (refEl?.textContent) parts.push(refEl.textContent);
+    }
+  }
+
+  // Bounded nearby-text detection: immediate previous sibling or compact parent container only.
+  const prevSiblingText = el.previousElementSibling?.textContent?.replace(/\s+/g, ' ').trim();
+  if (prevSiblingText && prevSiblingText.length <= 120) {
+    parts.push(prevSiblingText);
+  }
+
+  const parent = el.parentElement;
+  if (parent && parent !== document.body && parent !== document.documentElement) {
+    const parentText = parent.textContent?.replace(/\s+/g, ' ').trim();
+    if (parentText && parentText.length <= 120) {
+      parts.push(parentText);
     }
   }
 
@@ -151,7 +189,7 @@ const SENSITIVE_FIELD_PATTERNS: Array<{ pattern: RegExp; category: string; reaso
     reason: 'Typing into bank account or financial credential fields is blocked for security',
   },
   {
-    pattern: /\b(ssn|social[- ]?security|tax[- ]?id|ein|tin|passport[- ]?(number|no)?|driver'?s?[- ]?licen[cs]e|national[- ]?id)\b/i,
+    pattern: /\b(ssn|social[- ]?security|tax[- ]?id|ein|tin[- ]?(number|no|id)|passport[- ]?(number|no)?|driver'?s?[- ]?licen[cs]e|national[- ]?id)\b/i,
     category: 'sensitive_identifier',
     reason: 'Typing into sensitive personal identifier fields is blocked for security',
   },
@@ -172,6 +210,21 @@ export function classifySensitiveField(el: Element): SensitiveFieldClassificatio
         blocked: true,
         category: 'hidden',
         reason: 'Typing into hidden input fields is blocked for security',
+      };
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const textSecurity = window
+      .getComputedStyle(el)
+      .getPropertyValue('-webkit-text-security')
+      .trim()
+      .toLowerCase();
+    if (textSecurity && textSecurity !== 'none') {
+      return {
+        blocked: true,
+        category: 'password',
+        reason: 'Typing into CSS-masked sensitive fields (-webkit-text-security) is blocked for security',
       };
     }
   }

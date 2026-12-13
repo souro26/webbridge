@@ -429,10 +429,21 @@ async function handleNavigate(ws: WebSocket, req: BridgeRequestMessage): Promise
     const waitPromise = waitForTabComplete(target.id, NAVIGATION_WAIT_MS);
     await chrome.tabs.update(target.id, { url: urlCheck.url });
     const completedTab = await waitPromise;
+    const finalUrl = completedTab.url ?? (await chrome.tabs.get(target.id)).url;
+    const finalAccess = await ensureSiteAccess(finalUrl);
+    if (!finalAccess.ok) {
+      sendError(
+        ws,
+        req,
+        'PERMISSION_DENIED',
+        'Navigation redirected to a site that is not permitted by your WebBridge site rules.',
+      );
+      return;
+    }
 
     sendSuccess(ws, req, {
       tabId: completedTab.id ?? target.id,
-      url: completedTab.url ?? urlCheck.url,
+      url: finalUrl ?? urlCheck.url,
       title: completedTab.title ?? '',
     });
   } catch (err) {
@@ -814,7 +825,7 @@ chrome.tabs?.onRemoved?.addListener((tabId) => {
 });
 
 chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
-  if (changeInfo.url) {
+  if (changeInfo.url || changeInfo.status === 'loading') {
     approvalManager.invalidateTab(tabId);
     broadcastApprovalsChanged();
   }

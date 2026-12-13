@@ -157,6 +157,16 @@ describe('SQLite MemoryRepository integration', () => {
     expect(profileA?.displayName).toBe('Alice');
     expect(profileB?.displayName).toBe('Bob');
 
+    // Owner B attempting to pass Owner A's id must not collide, overwrite, or disclose Owner A's profile
+    const forgedB = await repo.upsertUserProfile({
+      ownerId: 'user-b',
+      id: 'user-a',
+      displayName: 'Bob Updated',
+    });
+    expect(forgedB.id).toBe('user-b');
+    expect(forgedB.ownerId).toBe('user-b');
+    expect((await repo.getUserProfile('user-a'))?.displayName).toBe('Alice');
+
     const memA = await repo.savePreference({
       ownerId: 'user-a',
       category: 'writing_preference',
@@ -288,12 +298,14 @@ describe('SQLite MemoryRepository integration', () => {
         VALUES ('default', 'Legacy User', 'Direct', '2026-01-01T00:00:00.000Z');
         INSERT INTO "memories" (id, category, content, confidence, source, approval_status, created_at, updated_at)
         VALUES ('m1', 'writing_preference', 'Keep paragraphs short.', 0.9, 'user_explicit', 'approved', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        INSERT INTO "memories" (id, category, content, confidence, source, approval_status, created_at, updated_at)
+        VALUES ('m2', 'writing_preference', 'Lead with specifics.', 0.8, 'user_correction', 'approved', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
       `);
     } finally {
       legacy.close();
     }
 
-    // Run full initializeDatabase (applies 0001)
+    // Run full initializeDatabase (applies 0001 and 0002)
     const handle = initializeDatabase(dbPath);
     handles.push(handle);
     const repo = new SqliteMemoryRepository(handle.db);
@@ -303,8 +315,12 @@ describe('SQLite MemoryRepository integration', () => {
     expect(profile?.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
 
     const memoriesList = await repo.getRelevantContext({});
-    expect(memoriesList).toHaveLength(1);
-    expect(memoriesList[0]?.content).toBe('Keep paragraphs short.');
-    expect(memoriesList[0]?.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
+    expect(memoriesList).toHaveLength(2);
+    const explicitRow = memoriesList.find((m) => m.id === 'm1');
+    const correctionRow = memoriesList.find((m) => m.id === 'm2');
+    expect(explicitRow?.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
+    expect(explicitRow?.provenance).toBe('explicit_statement');
+    expect(correctionRow?.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
+    expect(correctionRow?.provenance).toBe('inferred_from_edit');
   });
 });

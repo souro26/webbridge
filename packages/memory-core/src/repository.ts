@@ -194,7 +194,7 @@ export class SqliteMemoryRepository implements MemoryRepository {
       .limit(1)
       .all()[0];
 
-    const id = existing?.id ?? params.id?.trim() ?? owner;
+    const id = existing?.id ?? owner;
 
     const resolveField = (incoming: string | null | undefined, prev: string | null | undefined): string | undefined => {
       if (incoming === null) return undefined;
