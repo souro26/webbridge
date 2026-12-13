@@ -5,6 +5,7 @@ Local-first browser automation bridge and personal context manager exposed over 
 ## Workspace Structure
 
 - `apps/mcp-server` — Node.js MCP server (`stdio`), single-owner Companion Daemon (`127.0.0.1` WebSocket + local IPC), and SQLite memory repository
+- `apps/gateway` — Remote MCP Gateway (`StreamableHTTPServerTransport`, OAuth 2.1 + PKCE, device pairing/revocation, and WSS Companion tunnel)
 - `apps/extension` — Chrome Manifest V3 extension (React + Vite) with Popup and Sidepanel UI
 - `packages/shared` — Shared TypeScript types, Zod tool/protocol schemas, and structured errors
 - `packages/browser-core` — Transport-agnostic `BrowserTransport` & `TransportBrowserController`
@@ -39,6 +40,30 @@ pnpm test:e2e
 
 - **Single-Owner Companion Daemon**: The first `webbridge` process binds `127.0.0.1:37412` (WebSocket) and opens the SQLite database, while also listening on a private local IPC endpoint (Windows named pipe `\\.\pipe\webbridge-companion-...` or POSIX `0700` directory socket `0600`). Subsequent MCP client processes attach as thin `stdio`-to-IPC proxies without `EADDRINUSE` or SQLite lock conflicts.
 - **Token Pairing**: A cryptographically random 32-byte hex token is generated on first run and stored with `0600` permissions. The extension must authenticate via `auth_hello` within 5 seconds using constant-time (`timingSafeEqual`) comparison before any bridge requests are accepted.
+
+## Remote MCP Gateway (v0.2 — Milestone 2)
+
+`apps/gateway` provides a Streamable HTTP MCP endpoint (`/mcp`), OAuth 2.1 + PKCE authorization, device pairing, and an outbound WSS tunnel (`/tunnel`) for the Local Companion (`RemoteTunnelClient`).
+
+### Local Startup
+
+```bash
+pnpm dev:gateway
+```
+
+By default in non-production environments, the Gateway listens on `http://127.0.0.1:8787` with `SqliteControlPlaneStore` (`~/.webbridge/gateway.sqlite`) and `LocalDevIdentityProvider` (`WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH=true`). In `NODE_ENV=production`, `LocalDevIdentityProvider` is disabled and `WEBBRIDGE_GATEWAY_TOKEN_SECRET` is required.
+
+Key endpoints:
+- `GET /.well-known/oauth-protected-resource` (RFC 9728)
+- `GET /.well-known/oauth-authorization-server` (RFC 8414)
+- `POST /oauth/register` (RFC 7591), `GET/POST /oauth/authorize`, `POST /oauth/token`, `POST /oauth/revoke`
+- `POST /api/pairing/start`, `GET /pair`, `POST /api/pairing/approve`, `POST /api/pairing/poll`, `POST /api/devices/:deviceId/revoke`
+- `ALL /mcp` (Streamable HTTP MCP) and `WSS /tunnel` (Companion Ed25519 tunnel)
+
+### Status & Compatibility
+- **Implemented & Tested Locally:** Gateway OAuth 2.1 + PKCE, device pairing/revocation, Ed25519 WSS tunnel, `StreamableHTTPServerTransport` routing, and multi-user session isolation (`pnpm test:gateway`).
+- **Requires External Infrastructure:** Public HTTPS/TLS 1.3 domain, production OIDC `IdentityProvider`, and shared Redis/PostgreSQL adapters for multi-instance scaling.
+- **Not Yet Tested Live:** `claude.ai` and `chatgpt.com` remote MCP connections have not yet been tested against a live public deployment.
 
 ## Security Controls
 

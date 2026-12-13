@@ -58,6 +58,40 @@ importers:
         specifier: ^6.2.5
         version: 6.4.6(@types/node@22.20.8)(tsx@4.23.15)
 
+  apps/gateway:
+    dependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.11.0
+        version: 1.32.2(zod@3.25.76)
+      '@webbridge/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      better-sqlite3:
+        specifier: ^11.9.1
+        version: 11.10.0
+      ws:
+        specifier: ^8.18.1
+        version: 8.23.2
+      zod:
+        specifier: ^3.24.2
+        version: 3.25.76
+    devDependencies:
+      '@types/better-sqlite3':
+        specifier: ^7.6.13
+        version: 7.6.13
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.8
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.2
+      tsx:
+        specifier: ^4.19.3
+        version: 4.23.15
+      typescript:
+        specifier: ^5.8.2
+        version: 5.9.3
+
   apps/mcp-server:
     dependencies:
       '@modelcontextprotocol/sdk':

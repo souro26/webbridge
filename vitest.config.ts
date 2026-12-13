@@ -7,6 +7,7 @@ export default defineConfig({
       '@webbridge/shared': path.resolve(__dirname, 'packages/shared/src/index.ts'),
       '@webbridge/browser-core': path.resolve(__dirname, 'packages/browser-core/src/index.ts'),
       '@webbridge/memory-core': path.resolve(__dirname, 'packages/memory-core/src/index.ts'),
+      '@webbridge/gateway': path.resolve(__dirname, 'apps/gateway/src/index.ts'),
     },
   },
   test: {

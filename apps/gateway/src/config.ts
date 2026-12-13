@@ -1,0 +1,119 @@
+import os from 'node:os';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { DEFAULT_TUNNEL_MAX_FRAME_BYTES } from '@webbridge/shared';
+
+export interface GatewayConfig {
+  instanceId: string;
+  host: string;
+  port: number;
+  publicBaseUrl: string;
+  dbPath: string;
+  tokenSigningSecret: string;
+  allowLocalDevAuth: boolean;
+  allowedOrigins: string[];
+  maxFrameBytes: number;
+  maxHttpBodyBytes: number;
+  maxSessionsPerUser: number;
+  maxSessionsPerDevice: number;
+  maxPendingRequestsPerSession: number;
+  sessionTtlMs: number;
+  requestTimeoutMs: number;
+  tunnelAuthTimeoutMs: number;
+  tunnelHeartbeatIntervalMs: number;
+  tunnelHeartbeatTimeoutMs: number;
+  pairingCodeTtlMs: number;
+  accessTokenTtlSec: number;
+  refreshTokenTtlSec: number;
+  authCodeTtlSec: number;
+  rateLimitMaxRequests: number;
+  rateLimitWindowMs: number;
+}
+
+export function getDefaultGatewayDbPath(): string {
+  return path.join(os.homedir(), '.webbridge', 'gateway.sqlite');
+}
+
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parsePort(value: string | undefined, fallback: number): number {
+  if (value === undefined || value === '') return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
+  const host = env.WEBBRIDGE_GATEWAY_HOST?.trim() || '127.0.0.1';
+  const port = parsePort(env.WEBBRIDGE_GATEWAY_PORT, 8787);
+  const publicBaseUrl = (
+    env.WEBBRIDGE_GATEWAY_PUBLIC_URL?.trim() || `http://${host}:${port}`
+  ).replace(/\/+$/, '');
+
+  const isProd = env.NODE_ENV === 'production';
+  const allowLocalDevAuth =
+    env.WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH === 'true' ||
+    (!isProd && env.WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH !== 'false');
+
+  if (isProd && allowLocalDevAuth) {
+    throw new Error(
+      'SECURITY_ERROR: Local dev auth adapter cannot be enabled when NODE_ENV=production',
+    );
+  }
+
+  const tokenSigningSecret =
+    env.WEBBRIDGE_GATEWAY_TOKEN_SECRET?.trim() || randomBytes(32).toString('hex');
+
+  if (isProd && !env.WEBBRIDGE_GATEWAY_TOKEN_SECRET?.trim()) {
+    throw new Error(
+      'CONFIGURATION_ERROR: WEBBRIDGE_GATEWAY_TOKEN_SECRET is required in production',
+    );
+  }
+
+  const allowedOrigins = (env.WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return {
+    instanceId: env.WEBBRIDGE_GATEWAY_INSTANCE_ID?.trim() || `gw-${randomBytes(6).toString('hex')}`,
+    host,
+    port,
+    publicBaseUrl,
+    dbPath: env.WEBBRIDGE_GATEWAY_DB_PATH?.trim() || getDefaultGatewayDbPath(),
+    tokenSigningSecret,
+    allowLocalDevAuth,
+    allowedOrigins,
+    maxFrameBytes: parsePositiveInt(env.WEBBRIDGE_GATEWAY_MAX_FRAME_BYTES, DEFAULT_TUNNEL_MAX_FRAME_BYTES),
+    maxHttpBodyBytes: parsePositiveInt(env.WEBBRIDGE_GATEWAY_MAX_BODY_BYTES, 2 * 1024 * 1024),
+    maxSessionsPerUser: parsePositiveInt(env.WEBBRIDGE_GATEWAY_MAX_SESSIONS_PER_USER, 10),
+    maxSessionsPerDevice: parsePositiveInt(env.WEBBRIDGE_GATEWAY_MAX_SESSIONS_PER_DEVICE, 5),
+    maxPendingRequestsPerSession: parsePositiveInt(
+      env.WEBBRIDGE_GATEWAY_MAX_PENDING_REQUESTS,
+      32,
+    ),
+    sessionTtlMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_SESSION_TTL_MS, 30 * 60 * 1000),
+    requestTimeoutMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_REQUEST_TIMEOUT_MS, 30_000),
+    tunnelAuthTimeoutMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_TUNNEL_AUTH_TIMEOUT_MS, 5_000),
+    tunnelHeartbeatIntervalMs: parsePositiveInt(
+      env.WEBBRIDGE_GATEWAY_HEARTBEAT_INTERVAL_MS,
+      20_000,
+    ),
+    tunnelHeartbeatTimeoutMs: parsePositiveInt(
+      env.WEBBRIDGE_GATEWAY_HEARTBEAT_TIMEOUT_MS,
+      10_000,
+    ),
+    pairingCodeTtlMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_PAIRING_TTL_MS, 5 * 60 * 1000),
+    accessTokenTtlSec: parsePositiveInt(env.WEBBRIDGE_GATEWAY_ACCESS_TOKEN_TTL_SEC, 15 * 60),
+    refreshTokenTtlSec: parsePositiveInt(
+      env.WEBBRIDGE_GATEWAY_REFRESH_TOKEN_TTL_SEC,
+      7 * 24 * 60 * 60,
+    ),
+    authCodeTtlSec: parsePositiveInt(env.WEBBRIDGE_GATEWAY_AUTH_CODE_TTL_SEC, 120),
+    rateLimitMaxRequests: parsePositiveInt(env.WEBBRIDGE_GATEWAY_RATE_LIMIT_MAX, 120),
+    rateLimitWindowMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_RATE_LIMIT_WINDOW_MS, 60_000),
+  };
+}

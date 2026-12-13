@@ -1,0 +1,594 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+
+export interface PairedDeviceRecord {
+  deviceId: string;
+  userId: string;
+  publicKeyPem: string;
+  deviceName?: string;
+  pairedAt: string;
+  revokedAt: string | null;
+}
+
+export interface PairingRequestRecord {
+  pairingCode: string;
+  deviceId: string;
+  publicKeyPem: string;
+  deviceName?: string;
+  createdAt: string;
+  expiresAt: string;
+  consumedAt: string | null;
+  approvedByUserId: string | null;
+}
+
+export interface OAuthClientRecord {
+  clientId: string;
+  clientSecretHash: string | null;
+  clientName: string;
+  redirectUris: string[];
+  grantTypes: string[];
+  responseTypes: string[];
+  tokenEndpointAuthMethod: 'none' | 'client_secret_post';
+  createdAt: string;
+}
+
+export interface OAuthAuthCodeRecord {
+  codeHash: string;
+  clientId: string;
+  userId: string;
+  deviceId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  resource: string;
+  scope: string;
+  expiresAt: string;
+  usedAt: string | null;
+}
+
+export interface OAuthRefreshTokenRecord {
+  tokenHash: string;
+  familyId: string;
+  clientId: string;
+  userId: string;
+  deviceId: string;
+  resource: string;
+  scope: string;
+  expiresAt: string;
+  rotatedAt: string | null;
+  revokedAt: string | null;
+}
+
+/**
+ * Persistent control-plane metadata store.
+ * PRIVACY INVARIANT: Must ONLY store user/device identity references, public keys,
+ * pairing/revocation state, and OAuth metadata — NEVER user memories, profiles,
+ * webpage content, screenshots, or MCP tool payloads.
+ */
+export interface ControlPlaneStore {
+  createPairingRequest(record: PairingRequestRecord): Promise<void>;
+  getPairingRequest(pairingCode: string): Promise<PairingRequestRecord | null>;
+  consumePairingRequest(
+    pairingCode: string,
+    approvedByUserId: string,
+    consumedAt: string,
+  ): Promise<boolean>;
+
+  upsertPairedDevice(device: PairedDeviceRecord): Promise<void>;
+  getDevice(deviceId: string): Promise<PairedDeviceRecord | null>;
+  listDevicesByUser(userId: string): Promise<PairedDeviceRecord[]>;
+  revokeDevice(deviceId: string, userId: string, revokedAt: string): Promise<boolean>;
+
+  saveOAuthClient(client: OAuthClientRecord): Promise<void>;
+  getOAuthClient(clientId: string): Promise<OAuthClientRecord | null>;
+
+  saveAuthCode(record: OAuthAuthCodeRecord): Promise<void>;
+  consumeAuthCode(codeHash: string, usedAt: string): Promise<OAuthAuthCodeRecord | null>;
+
+  saveRefreshToken(record: OAuthRefreshTokenRecord): Promise<void>;
+  getRefreshToken(tokenHash: string): Promise<OAuthRefreshTokenRecord | null>;
+  markRefreshTokenRotated(tokenHash: string, rotatedAt: string): Promise<boolean>;
+  revokeRefreshTokenFamily(familyId: string, revokedAt: string): Promise<void>;
+  revokeRefreshToken(tokenHash: string, revokedAt: string): Promise<void>;
+
+  revokeAccessToken(jti: string, expiresAt: string): Promise<void>;
+  isAccessTokenRevoked(jti: string): Promise<boolean>;
+
+  close(): Promise<void>;
+}
+
+export class InMemoryControlPlaneStore implements ControlPlaneStore {
+  private readonly pairingRequests = new Map<string, PairingRequestRecord>();
+  private readonly devices = new Map<string, PairedDeviceRecord>();
+  private readonly oauthClients = new Map<string, OAuthClientRecord>();
+  private readonly authCodes = new Map<string, OAuthAuthCodeRecord>();
+  private readonly refreshTokens = new Map<string, OAuthRefreshTokenRecord>();
+  private readonly revokedJtis = new Map<string, string>();
+
+  async createPairingRequest(record: PairingRequestRecord): Promise<void> {
+    this.pairingRequests.set(record.pairingCode, { ...record });
+  }
+
+  async getPairingRequest(pairingCode: string): Promise<PairingRequestRecord | null> {
+    const found = this.pairingRequests.get(pairingCode);
+    return found ? { ...found } : null;
+  }
+
+  async consumePairingRequest(
+    pairingCode: string,
+    approvedByUserId: string,
+    consumedAt: string,
+  ): Promise<boolean> {
+    const existing = this.pairingRequests.get(pairingCode);
+    if (!existing || existing.consumedAt !== null) return false;
+    this.pairingRequests.set(pairingCode, {
+      ...existing,
+      consumedAt,
+      approvedByUserId,
+    });
+    return true;
+  }
+
+  async upsertPairedDevice(device: PairedDeviceRecord): Promise<void> {
+    this.devices.set(device.deviceId, { ...device });
+  }
+
+  async getDevice(deviceId: string): Promise<PairedDeviceRecord | null> {
+    const found = this.devices.get(deviceId);
+    return found ? { ...found } : null;
+  }
+
+  async listDevicesByUser(userId: string): Promise<PairedDeviceRecord[]> {
+    return Array.from(this.devices.values())
+      .filter((d) => d.userId === userId)
+      .map((d) => ({ ...d }));
+  }
+
+  async revokeDevice(deviceId: string, userId: string, revokedAt: string): Promise<boolean> {
+    const existing = this.devices.get(deviceId);
+    if (!existing || existing.userId !== userId) return false;
+    this.devices.set(deviceId, { ...existing, revokedAt });
+    return true;
+  }
+
+  async saveOAuthClient(client: OAuthClientRecord): Promise<void> {
+    this.oauthClients.set(client.clientId, {
+      ...client,
+      redirectUris: [...client.redirectUris],
+      grantTypes: [...client.grantTypes],
+      responseTypes: [...client.responseTypes],
+    });
+  }
+
+  async getOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    const found = this.oauthClients.get(clientId);
+    return found
+      ? {
+          ...found,
+          redirectUris: [...found.redirectUris],
+          grantTypes: [...found.grantTypes],
+          responseTypes: [...found.responseTypes],
+        }
+      : null;
+  }
+
+  async saveAuthCode(record: OAuthAuthCodeRecord): Promise<void> {
+    this.authCodes.set(record.codeHash, { ...record });
+  }
+
+  async consumeAuthCode(codeHash: string, usedAt: string): Promise<OAuthAuthCodeRecord | null> {
+    const existing = this.authCodes.get(codeHash);
+    if (!existing || existing.usedAt !== null) return null;
+    this.authCodes.set(codeHash, { ...existing, usedAt });
+    return { ...existing };
+  }
+
+  async saveRefreshToken(record: OAuthRefreshTokenRecord): Promise<void> {
+    this.refreshTokens.set(record.tokenHash, { ...record });
+  }
+
+  async getRefreshToken(tokenHash: string): Promise<OAuthRefreshTokenRecord | null> {
+    const found = this.refreshTokens.get(tokenHash);
+    return found ? { ...found } : null;
+  }
+
+  async markRefreshTokenRotated(tokenHash: string, rotatedAt: string): Promise<boolean> {
+    const existing = this.refreshTokens.get(tokenHash);
+    if (!existing || existing.rotatedAt !== null || existing.revokedAt !== null) return false;
+    this.refreshTokens.set(tokenHash, { ...existing, rotatedAt });
+    return true;
+  }
+
+  async revokeRefreshTokenFamily(familyId: string, revokedAt: string): Promise<void> {
+    for (const [hash, record] of this.refreshTokens.entries()) {
+      if (record.familyId === familyId && record.revokedAt === null) {
+        this.refreshTokens.set(hash, { ...record, revokedAt });
+      }
+    }
+  }
+
+  async revokeRefreshToken(tokenHash: string, revokedAt: string): Promise<void> {
+    const existing = this.refreshTokens.get(tokenHash);
+    if (existing && existing.revokedAt === null) {
+      this.refreshTokens.set(tokenHash, { ...existing, revokedAt });
+    }
+  }
+
+  async revokeAccessToken(jti: string, expiresAt: string): Promise<void> {
+    this.revokedJtis.set(jti, expiresAt);
+  }
+
+  async isAccessTokenRevoked(jti: string): Promise<boolean> {
+    return this.revokedJtis.has(jti);
+  }
+
+  async close(): Promise<void> {
+    // No-op for in-memory store.
+  }
+}
+
+/**
+ * Local/single-node SQLite control-plane metadata store.
+ * Can be swapped for PostgreSQL without modifying Gateway business logic.
+ */
+export class SqliteControlPlaneStore implements ControlPlaneStore {
+  private readonly db: Database.Database;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new Database(dbPath);
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('foreign_keys = ON');
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS pairing_requests (
+        pairing_code TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        public_key_pem TEXT NOT NULL,
+        device_name TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        approved_by_user_id TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS paired_devices (
+        device_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        public_key_pem TEXT NOT NULL,
+        device_name TEXT,
+        paired_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_paired_devices_user ON paired_devices(user_id);
+
+      CREATE TABLE IF NOT EXISTS oauth_clients (
+        client_id TEXT PRIMARY KEY,
+        client_secret_hash TEXT,
+        client_name TEXT NOT NULL,
+        redirect_uris_json TEXT NOT NULL,
+        grant_types_json TEXT NOT NULL,
+        response_types_json TEXT NOT NULL,
+        token_endpoint_auth_method TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+        code_hash TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL,
+        code_challenge TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        used_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+        token_hash TEXT PRIMARY KEY,
+        family_id TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        rotated_at TEXT,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_refresh_family ON oauth_refresh_tokens(family_id);
+
+      CREATE TABLE IF NOT EXISTS revoked_access_tokens (
+        jti TEXT PRIMARY KEY,
+        expires_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  async createPairingRequest(record: PairingRequestRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO pairing_requests (
+          pairing_code, device_id, public_key_pem, device_name, created_at, expires_at, consumed_at, approved_by_user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.pairingCode,
+        record.deviceId,
+        record.publicKeyPem,
+        record.deviceName ?? null,
+        record.createdAt,
+        record.expiresAt,
+        record.consumedAt,
+        record.approvedByUserId,
+      );
+  }
+
+  async getPairingRequest(pairingCode: string): Promise<PairingRequestRecord | null> {
+    const row = this.db
+      .prepare('SELECT * FROM pairing_requests WHERE pairing_code = ?')
+      .get(pairingCode) as Record<string, string | null> | undefined;
+    if (!row) return null;
+    return {
+      pairingCode: row.pairing_code as string,
+      deviceId: row.device_id as string,
+      publicKeyPem: row.public_key_pem as string,
+      ...(row.device_name ? { deviceName: row.device_name } : {}),
+      createdAt: row.created_at as string,
+      expiresAt: row.expires_at as string,
+      consumedAt: row.consumed_at ?? null,
+      approvedByUserId: row.approved_by_user_id ?? null,
+    };
+  }
+
+  async consumePairingRequest(
+    pairingCode: string,
+    approvedByUserId: string,
+    consumedAt: string,
+  ): Promise<boolean> {
+    const result = this.db
+      .prepare(
+        `UPDATE pairing_requests
+         SET consumed_at = ?, approved_by_user_id = ?
+         WHERE pairing_code = ? AND consumed_at IS NULL`,
+      )
+      .run(consumedAt, approvedByUserId, pairingCode);
+    return result.changes > 0;
+  }
+
+  async upsertPairedDevice(device: PairedDeviceRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO paired_devices (device_id, user_id, public_key_pem, device_name, paired_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device_id) DO UPDATE SET
+           user_id = excluded.user_id,
+           public_key_pem = excluded.public_key_pem,
+           device_name = excluded.device_name,
+           paired_at = excluded.paired_at,
+           revoked_at = excluded.revoked_at`,
+      )
+      .run(
+        device.deviceId,
+        device.userId,
+        device.publicKeyPem,
+        device.deviceName ?? null,
+        device.pairedAt,
+        device.revokedAt,
+      );
+  }
+
+  async getDevice(deviceId: string): Promise<PairedDeviceRecord | null> {
+    const row = this.db
+      .prepare('SELECT * FROM paired_devices WHERE device_id = ?')
+      .get(deviceId) as Record<string, string | null> | undefined;
+    if (!row) return null;
+    return {
+      deviceId: row.device_id as string,
+      userId: row.user_id as string,
+      publicKeyPem: row.public_key_pem as string,
+      ...(row.device_name ? { deviceName: row.device_name } : {}),
+      pairedAt: row.paired_at as string,
+      revokedAt: row.revoked_at ?? null,
+    };
+  }
+
+  async listDevicesByUser(userId: string): Promise<PairedDeviceRecord[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM paired_devices WHERE user_id = ? ORDER BY paired_at DESC')
+      .all(userId) as Array<Record<string, string | null>>;
+    return rows.map((row) => ({
+      deviceId: row.device_id as string,
+      userId: row.user_id as string,
+      publicKeyPem: row.public_key_pem as string,
+      ...(row.device_name ? { deviceName: row.device_name } : {}),
+      pairedAt: row.paired_at as string,
+      revokedAt: row.revoked_at ?? null,
+    }));
+  }
+
+  async revokeDevice(deviceId: string, userId: string, revokedAt: string): Promise<boolean> {
+    const result = this.db
+      .prepare('UPDATE paired_devices SET revoked_at = ? WHERE device_id = ? AND user_id = ?')
+      .run(revokedAt, deviceId, userId);
+    return result.changes > 0;
+  }
+
+  async saveOAuthClient(client: OAuthClientRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO oauth_clients (
+          client_id, client_secret_hash, client_name, redirect_uris_json,
+          grant_types_json, response_types_json, token_endpoint_auth_method, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        client.clientId,
+        client.clientSecretHash,
+        client.clientName,
+        JSON.stringify(client.redirectUris),
+        JSON.stringify(client.grantTypes),
+        JSON.stringify(client.responseTypes),
+        client.tokenEndpointAuthMethod,
+        client.createdAt,
+      );
+  }
+
+  async getOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    const row = this.db
+      .prepare('SELECT * FROM oauth_clients WHERE client_id = ?')
+      .get(clientId) as Record<string, string | null> | undefined;
+    if (!row) return null;
+    return {
+      clientId: row.client_id as string,
+      clientSecretHash: row.client_secret_hash ?? null,
+      clientName: row.client_name as string,
+      redirectUris: JSON.parse(row.redirect_uris_json as string) as string[],
+      grantTypes: JSON.parse(row.grant_types_json as string) as string[],
+      responseTypes: JSON.parse(row.response_types_json as string) as string[],
+      tokenEndpointAuthMethod: row.token_endpoint_auth_method as 'none' | 'client_secret_post',
+      createdAt: row.created_at as string,
+    };
+  }
+
+  async saveAuthCode(record: OAuthAuthCodeRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO oauth_auth_codes (
+          code_hash, client_id, user_id, device_id, redirect_uri,
+          code_challenge, resource, scope, expires_at, used_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.codeHash,
+        record.clientId,
+        record.userId,
+        record.deviceId,
+        record.redirectUri,
+        record.codeChallenge,
+        record.resource,
+        record.scope,
+        record.expiresAt,
+        record.usedAt,
+      );
+  }
+
+  async consumeAuthCode(codeHash: string, usedAt: string): Promise<OAuthAuthCodeRecord | null> {
+    const txn = this.db.transaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM oauth_auth_codes WHERE code_hash = ? AND used_at IS NULL')
+        .get(codeHash) as Record<string, string | null> | undefined;
+      if (!row) return null;
+      this.db
+        .prepare('UPDATE oauth_auth_codes SET used_at = ? WHERE code_hash = ?')
+        .run(usedAt, codeHash);
+      return {
+        codeHash: row.code_hash as string,
+        clientId: row.client_id as string,
+        userId: row.user_id as string,
+        deviceId: row.device_id as string,
+        redirectUri: row.redirect_uri as string,
+        codeChallenge: row.code_challenge as string,
+        resource: row.resource as string,
+        scope: row.scope as string,
+        expiresAt: row.expires_at as string,
+        usedAt,
+      };
+    });
+    return txn();
+  }
+
+  async saveRefreshToken(record: OAuthRefreshTokenRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO oauth_refresh_tokens (
+          token_hash, family_id, client_id, user_id, device_id,
+          resource, scope, expires_at, rotated_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.tokenHash,
+        record.familyId,
+        record.clientId,
+        record.userId,
+        record.deviceId,
+        record.resource,
+        record.scope,
+        record.expiresAt,
+        record.rotatedAt,
+        record.revokedAt,
+      );
+  }
+
+  async getRefreshToken(tokenHash: string): Promise<OAuthRefreshTokenRecord | null> {
+    const row = this.db
+      .prepare('SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?')
+      .get(tokenHash) as Record<string, string | null> | undefined;
+    if (!row) return null;
+    return {
+      tokenHash: row.token_hash as string,
+      familyId: row.family_id as string,
+      clientId: row.client_id as string,
+      userId: row.user_id as string,
+      deviceId: row.device_id as string,
+      resource: row.resource as string,
+      scope: row.scope as string,
+      expiresAt: row.expires_at as string,
+      rotatedAt: row.rotated_at ?? null,
+      revokedAt: row.revoked_at ?? null,
+    };
+  }
+
+  async markRefreshTokenRotated(tokenHash: string, rotatedAt: string): Promise<boolean> {
+    const result = this.db
+      .prepare(
+        `UPDATE oauth_refresh_tokens
+         SET rotated_at = ?
+         WHERE token_hash = ? AND rotated_at IS NULL AND revoked_at IS NULL`,
+      )
+      .run(rotatedAt, tokenHash);
+    return result.changes > 0;
+  }
+
+  async revokeRefreshTokenFamily(familyId: string, revokedAt: string): Promise<void> {
+    this.db
+      .prepare(
+        'UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL',
+      )
+      .run(revokedAt, familyId);
+  }
+
+  async revokeRefreshToken(tokenHash: string, revokedAt: string): Promise<void> {
+    this.db
+      .prepare(
+        'UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL',
+      )
+      .run(revokedAt, tokenHash);
+  }
+
+  async revokeAccessToken(jti: string, expiresAt: string): Promise<void> {
+    this.db
+      .prepare(
+        'INSERT OR REPLACE INTO revoked_access_tokens (jti, expires_at) VALUES (?, ?)',
+      )
+      .run(jti, expiresAt);
+  }
+
+  async isAccessTokenRevoked(jti: string): Promise<boolean> {
+    const row = this.db
+      .prepare('SELECT 1 FROM revoked_access_tokens WHERE jti = ?')
+      .get(jti);
+    return row !== undefined;
+  }
+
+  async close(): Promise<void> {
+    this.db.close();
+  }
+}

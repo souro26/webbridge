@@ -10,10 +10,13 @@ import {
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  buildChallengeSigningTranscript,
   WebBridgeError,
   type TunnelAuthMessage,
   type TunnelChallengeMessage,
 } from '@webbridge/shared';
+
+export { buildChallengeSigningTranscript };
 
 export interface DeviceCredentials {
   deviceId: string;
@@ -159,27 +162,6 @@ export function toPublicDeviceIdentity(credentials: DeviceCredentials): PublicDe
     publicKeyPem: credentials.publicKeyPem,
     createdAt: credentials.createdAt,
   };
-}
-
-export function buildChallengeSigningTranscript(params: {
-  challengeId: string;
-  nonce: string;
-  deviceId: string;
-  userId: string;
-  gatewayOrigin: string;
-  issuedAt: string;
-  expiresAt: string;
-}): string {
-  return JSON.stringify([
-    'webbridge-tunnel-auth-v1',
-    params.challengeId,
-    params.nonce,
-    params.deviceId,
-    params.userId,
-    params.gatewayOrigin,
-    params.issuedAt,
-    params.expiresAt,
-  ]);
 }
 
 export function signTunnelChallenge(

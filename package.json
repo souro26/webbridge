@@ -17,7 +17,9 @@
     "db:generate": "pnpm --filter @webbridge/memory-core db:generate",
     "db:migrate": "pnpm --filter @webbridge/memory-core db:migrate",
     "dev:mcp": "pnpm --filter @webbridge/mcp-server dev",
+    "dev:gateway": "pnpm --filter @webbridge/gateway dev",
     "dev:extension": "pnpm --filter @webbridge/extension dev",
+    "test:gateway": "vitest run gateway-",
     "clean": "pnpm -r clean"
   },
   "devDependencies": {

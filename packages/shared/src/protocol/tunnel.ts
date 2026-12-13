@@ -123,6 +123,27 @@ export type TunnelPingMessage = z.infer<typeof TunnelPingMessageSchema>;
 export type TunnelPongMessage = z.infer<typeof TunnelPongMessageSchema>;
 export type TunnelWireMessage = z.infer<typeof TunnelWireMessageSchema>;
 
+export function buildChallengeSigningTranscript(params: {
+  challengeId: string;
+  nonce: string;
+  deviceId: string;
+  userId: string;
+  gatewayOrigin: string;
+  issuedAt: string;
+  expiresAt: string;
+}): string {
+  return JSON.stringify([
+    'webbridge-tunnel-auth-v1',
+    params.challengeId,
+    params.nonce,
+    params.deviceId,
+    params.userId,
+    params.gatewayOrigin,
+    params.issuedAt,
+    params.expiresAt,
+  ]);
+}
+
 export function parseTunnelMessage(
   raw: string | Buffer,
   maxFrameBytes = DEFAULT_TUNNEL_MAX_FRAME_BYTES,
