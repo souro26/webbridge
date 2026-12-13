@@ -120,6 +120,33 @@ export class IpcServerTransport implements Transport {
   }
 }
 
+export function ensurePrivateIpcDirectory(ipcPath: string): void {
+  const dir = path.dirname(ipcPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      fs.chmodSync(dir, 0o700);
+    }
+    return;
+  }
+
+  const stat = fs.statSync(dir);
+  if (!stat.isDirectory()) {
+    throw new Error(`IPC socket parent path is not a directory: ${dir}`);
+  }
+
+  if (process.platform !== 'win32') {
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      throw new Error(`IPC socket directory must be owned by the current user: ${dir}`);
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      throw new Error(
+        `IPC socket directory permissions are too permissive (${(stat.mode & 0o777).toString(8)}): ${dir}. Use a dedicated directory with 0700 permissions.`,
+      );
+    }
+  }
+}
+
 export interface LocalIpcServerOptions {
   ipcPath: string;
   createSessionServer: () => McpServer;
@@ -142,9 +169,7 @@ export class LocalIpcServer {
     if (this.server) return;
 
     if (process.platform !== 'win32') {
-      const dir = path.dirname(this.options.ipcPath);
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      fs.chmodSync(dir, 0o700);
+      ensurePrivateIpcDirectory(this.options.ipcPath);
 
       // Remove stale socket file only if no active server is listening.
       if (fs.existsSync(this.options.ipcPath)) {

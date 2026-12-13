@@ -23,7 +23,7 @@ export function getDefaultIpcPath(port = DEFAULT_BRIDGE_PORT): string {
   if (process.platform === 'win32') {
     return `\\\\.\\pipe\\webbridge-mcp-${port}`;
   }
-  return path.join(getDefaultBaseDir(), `companion-${port}.sock`);
+  return path.join(getDefaultBaseDir(), 'run', `companion-${port}.sock`);
 }
 
 export interface ServerConfig {

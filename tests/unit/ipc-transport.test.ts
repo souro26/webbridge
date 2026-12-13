@@ -1,7 +1,15 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import type net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { describe, expect, it, vi } from 'vitest';
-import { IpcServerTransport } from '../../apps/mcp-server/src/transport/ipcTransport.js';
+import {
+  ensurePrivateIpcDirectory,
+  IpcServerTransport,
+  LocalIpcServer,
+} from '../../apps/mcp-server/src/transport/ipcTransport.js';
 
 class FakeNetSocket extends EventEmitter {
   public destroyed = false;
@@ -110,5 +118,66 @@ describe('IpcServerTransport', () => {
     expect(onerror).toHaveBeenCalledTimes(1);
     expect(socket.destroyed).toBe(true);
     expect(onclose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe.runIf(process.platform !== 'win32')('POSIX IPC directory and socket security', () => {
+  const noopLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+
+  it('rejects shared permissive directory without modifying its permissions', () => {
+    const tmpModeBefore = fs.statSync('/tmp').mode & 0o777;
+    expect(() => ensurePrivateIpcDirectory('/tmp/webbridge-unsafe.sock')).toThrow(
+      /too permissive/,
+    );
+    expect(fs.statSync('/tmp').mode & 0o777).toBe(tmpModeBefore);
+
+    const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-shared-'));
+    try {
+      fs.chmodSync(sharedDir, 0o755);
+      expect(() => ensurePrivateIpcDirectory(path.join(sharedDir, 'companion.sock'))).toThrow(
+        /too permissive/,
+      );
+      expect(fs.statSync(sharedDir).mode & 0o777).toBe(0o755);
+    } finally {
+      fs.rmSync(sharedDir, { recursive: true, force: true });
+    }
+  });
+
+  it('allows private 0700 directory, sets 0600 on socket, recovers stale socket, and preserves foreign socket on stop()', async () => {
+    const tmpModeBefore = fs.statSync('/tmp').mode & 0o777;
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-priv-'));
+    const privateDir = path.join(base, 'run');
+    const sockPath = path.join(privateDir, 'companion.sock');
+
+    try {
+      ensurePrivateIpcDirectory(sockPath);
+      expect(fs.statSync(privateDir).mode & 0o777).toBe(0o700);
+      expect(fs.statSync('/tmp').mode & 0o777).toBe(tmpModeBefore);
+
+      // Stale socket file is recovered cleanly
+      fs.writeFileSync(sockPath, '');
+      const srv1 = new LocalIpcServer({
+        ipcPath: sockPath,
+        createSessionServer: () => new McpServer({ name: 't', version: '0.1.0' }),
+        logger: noopLogger,
+      });
+      await srv1.start();
+      expect(fs.statSync(sockPath).mode & 0o777).toBe(0o600);
+
+      // Non-owning server failing to start does NOT remove srv1's socket on stop()
+      const srv2 = new LocalIpcServer({
+        ipcPath: sockPath,
+        createSessionServer: () => new McpServer({ name: 't', version: '0.1.0' }),
+        logger: noopLogger,
+      });
+      await expect(srv2.start()).rejects.toThrow();
+      await srv2.stop();
+      expect(fs.existsSync(sockPath)).toBe(true);
+
+      await srv1.stop();
+      expect(fs.existsSync(sockPath)).toBe(false);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 });
