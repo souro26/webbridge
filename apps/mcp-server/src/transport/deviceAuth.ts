@@ -99,6 +99,11 @@ export class DevFileDeviceCredentialStore implements DeviceCredentialStore {
       if (pub.asymmetricKeyType !== 'ed25519' || priv.asymmetricKeyType !== 'ed25519') {
         throw new Error('Non-Ed25519 key');
       }
+      const probeChallenge = randomBytes(32);
+      const probeSignature = sign(null, probeChallenge, priv);
+      if (!verify(null, probeChallenge, pub, probeSignature)) {
+        throw new Error('Ed25519 keypair mismatch');
+      }
     } catch {
       throw new WebBridgeError('VALIDATION_ERROR', 'Corrupted device credential file: invalid Ed25519 keypair');
     }

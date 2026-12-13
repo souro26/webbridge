@@ -168,6 +168,20 @@ describe('Ed25519 device authentication and credential stores', () => {
       }),
     );
     await expect(corruptStore.load()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    // Two individually valid but unrelated Ed25519 keys must be rejected
+    const otherCreds = generateDeviceIdentity('user-1');
+    fs.writeFileSync(
+      corruptPath,
+      JSON.stringify({
+        deviceId: creds.deviceId,
+        userId: creds.userId,
+        publicKeyPem: creds.publicKeyPem,
+        privateKeyPem: otherCreds.privateKeyPem,
+        createdAt: creds.createdAt,
+      }),
+    );
+    await expect(corruptStore.load()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
   });
 
   it('verifies valid Ed25519 challenge-response and rejects replay, expiry, wrong context, or wrong key', () => {
