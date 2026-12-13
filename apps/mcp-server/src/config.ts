@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { WebBridgeError } from '@webbridge/shared';
+
 export const DEFAULT_BRIDGE_PORT = 37412;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_IPC_MAX_FRAME_BYTES = 10 * 1024 * 1024;
@@ -17,6 +19,54 @@ export function getDefaultDbPath(): string {
 
 export function getDefaultTokenFilePath(): string {
   return path.join(getDefaultBaseDir(), 'bridge-token');
+}
+
+export function getDefaultDeviceCredentialFilePath(): string {
+  return path.join(getDefaultBaseDir(), 'device-credentials.json');
+}
+
+export function toTunnelWsUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new WebBridgeError('VALIDATION_ERROR', `Invalid gateway URL: ${rawUrl}`);
+  }
+  if (parsed.protocol === 'http:') {
+    parsed.protocol = 'ws:';
+  } else if (parsed.protocol === 'https:') {
+    parsed.protocol = 'wss:';
+  } else if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new WebBridgeError(
+      'VALIDATION_ERROR',
+      `Gateway URL must use http, https, ws, or wss scheme: ${rawUrl}`,
+    );
+  }
+  if (parsed.pathname === '' || parsed.pathname === '/') {
+    parsed.pathname = '/tunnel';
+  }
+  return parsed.toString();
+}
+
+export function toGatewayHttpBaseUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new WebBridgeError('VALIDATION_ERROR', `Invalid gateway URL: ${rawUrl}`);
+  }
+  if (parsed.protocol === 'ws:') {
+    parsed.protocol = 'http:';
+  } else if (parsed.protocol === 'wss:') {
+    parsed.protocol = 'https:';
+  } else if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new WebBridgeError(
+      'VALIDATION_ERROR',
+      `Gateway URL must use http, https, ws, or wss scheme: ${rawUrl}`,
+    );
+  }
+  parsed.pathname = parsed.pathname.replace(/\/tunnel\/?$/, '');
+  return parsed.toString().replace(/\/+$/, '');
 }
 
 export function getDefaultIpcPath(port = DEFAULT_BRIDGE_PORT): string {
@@ -35,6 +85,9 @@ export interface ServerConfig {
   ipcPath: string;
   ipcMaxFrameBytes: number;
   requestTimeoutMs: number;
+  gatewayUrl?: string;
+  deviceCredentialPath: string;
+  clientVersion: string;
 }
 
 function resolveOrCreateBridgeToken(tokenFilePath: string): string {
@@ -82,5 +135,11 @@ export function loadConfig(): ServerConfig {
         : DEFAULT_IPC_MAX_FRAME_BYTES,
     requestTimeoutMs:
       Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_REQUEST_TIMEOUT_MS,
+    ...(process.env.WEBBRIDGE_GATEWAY_URL?.trim()
+      ? { gatewayUrl: process.env.WEBBRIDGE_GATEWAY_URL.trim() }
+      : {}),
+    deviceCredentialPath:
+      process.env.WEBBRIDGE_DEVICE_CREDENTIALS_PATH?.trim() || getDefaultDeviceCredentialFilePath(),
+    clientVersion: '0.2.0',
   };
 }

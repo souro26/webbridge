@@ -3,11 +3,71 @@ import { loadConfig } from './config.js';
 import { createLogger } from './logger.js';
 import {
   formatMcpClientConfigSnippet,
+  pairDeviceWithGateway,
   resolveServerEntryPath,
   startWebBridgeServer,
 } from './services/index.js';
+import { DevFileDeviceCredentialStore } from './transport/index.js';
+
+function getArgValue(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  const prefix = `${flag}=`;
+  const eqArg = process.argv.find((a) => a.startsWith(prefix));
+  return eqArg ? eqArg.slice(prefix.length) : undefined;
+}
 
 const config = loadConfig();
+
+if (process.argv.includes('--pair')) {
+  const gatewayUrl = getArgValue('--gateway') ?? config.gatewayUrl ?? 'http://127.0.0.1:8787';
+  const deviceName = getArgValue('--device-name');
+  const deviceId = getArgValue('--device-id');
+  const force = process.argv.includes('--force');
+  const credentialStore = new DevFileDeviceCredentialStore(config.deviceCredentialPath);
+
+  try {
+    const identity = await pairDeviceWithGateway({
+      gatewayUrl,
+      credentialStore,
+      ...(deviceName ? { deviceName } : {}),
+      ...(deviceId ? { deviceId } : {}),
+      force,
+      onPrompt: (info) => {
+        process.stdout.write(
+          [
+            '',
+            'WebBridge Device Pairing',
+            '========================',
+            `Device ID       : ${info.deviceId}`,
+            `Pairing Code    : ${info.pairingCode}`,
+            `Approve in UI   : ${info.verificationUri}`,
+            `Expires At      : ${info.expiresAt}`,
+            '',
+            'Waiting for browser approval...',
+            '',
+          ].join('\n'),
+        );
+      },
+    });
+    process.stdout.write(
+      [
+        'Device paired successfully!',
+        `Device ID       : ${identity.deviceId}`,
+        `User ID         : ${identity.userId}`,
+        `Credentials     : ${config.deviceCredentialPath}`,
+        '',
+      ].join('\n'),
+    );
+    process.exit(0);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`Device pairing failed: ${message}\n`);
+    process.exit(1);
+  }
+}
 
 if (process.argv.includes('--setup')) {
   const entryPath = resolveServerEntryPath();
@@ -38,10 +98,14 @@ if (process.argv.includes('--setup')) {
 
 const logger = createLogger('mcp-server');
 const daemonOnly = process.argv.includes('--daemon') || process.argv.includes('--companion');
+const cliGatewayUrl = getArgValue('--gateway');
 
 let runtime: Awaited<ReturnType<typeof startWebBridgeServer>>;
 try {
-  runtime = await startWebBridgeServer(config, logger, { daemonOnly });
+  runtime = await startWebBridgeServer(config, logger, {
+    daemonOnly,
+    ...(cliGatewayUrl ? { gatewayUrl: cliGatewayUrl } : {}),
+  });
 } catch (err) {
   const structured =
     err instanceof WebBridgeError

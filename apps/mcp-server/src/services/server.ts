@@ -16,19 +16,26 @@ import {
   UpsertUserProfileInputSchema,
   WebBridgeError,
 } from '@webbridge/shared';
+import WebSocket from 'ws';
 import {
   DEFAULT_BRIDGE_PORT,
   DEFAULT_REQUEST_TIMEOUT_MS,
   getDefaultDbPath,
   getDefaultTokenFilePath,
   type ServerConfig,
+  toTunnelWsUrl,
 } from '../config.js';
 import type { Logger } from '../logger.js';
 import { registerBrowserTools, registerMemoryTools } from '../tools/index.js';
 import {
+  DevFileDeviceCredentialStore,
+  type DeviceCredentialStore,
+  type DeviceCredentials,
   LocalhostWebSocketTransport,
   LocalIpcServer,
   probeLocalIpc,
+  RemoteTunnelClient,
+  type TunnelSocketLike,
 } from '../transport/index.js';
 
 export interface WebBridgeMcpDeps {
@@ -42,12 +49,16 @@ export interface WebBridgeMcpDeps {
 
 export interface WebBridgeRuntime {
   mode: 'standalone' | 'daemon' | 'proxy';
+  tunnelClient?: RemoteTunnelClient;
   stop(): Promise<void>;
 }
 
 export interface StartWebBridgeServerOptions {
   daemonOnly?: boolean;
   enableIpc?: boolean;
+  gatewayUrl?: string;
+  deviceCredentialStore?: DeviceCredentialStore;
+  createTunnelSocket?: (url: string) => TunnelSocketLike;
 }
 
 /**
@@ -406,6 +417,21 @@ export async function startWebBridgeServer(
 ): Promise<WebBridgeRuntime> {
   const enableIpc = options.enableIpc !== false;
   const daemonOnly = options.daemonOnly === true;
+  const rawGatewayUrl = options.gatewayUrl ?? config.gatewayUrl;
+  const tunnelWsUrl = rawGatewayUrl ? toTunnelWsUrl(rawGatewayUrl) : null;
+
+  let deviceCredentials: DeviceCredentials | null = null;
+  if (tunnelWsUrl) {
+    const credStore =
+      options.deviceCredentialStore ?? new DevFileDeviceCredentialStore(config.deviceCredentialPath);
+    deviceCredentials = await credStore.load();
+    if (!deviceCredentials) {
+      throw new WebBridgeError(
+        'AUTH_FAILED',
+        `No paired device credentials found at ${config.deviceCredentialPath}. Run with --pair --gateway <url> first.`,
+      );
+    }
+  }
 
   // If running in stdio mode and a Companion Daemon is already listening on ipcPath,
   // attach as a thin stdio-to-IPC proxy so SQLite and 127.0.0.1:port remain single-owner.
@@ -494,6 +520,7 @@ export async function startWebBridgeServer(
 
   let ipcServer: LocalIpcServer | null = null;
   let stdioMcpServer: McpServer | null = null;
+  let tunnelClient: RemoteTunnelClient | null = null;
 
   try {
     await bridgeTransport.start();
@@ -517,6 +544,29 @@ export async function startWebBridgeServer(
       await ipcServer.start();
     }
 
+    if (tunnelWsUrl && deviceCredentials) {
+      tunnelClient = new RemoteTunnelClient({
+        gatewayUrl: tunnelWsUrl,
+        credentials: deviceCredentials,
+        clientVersion: config.clientVersion,
+        createSocket:
+          options.createTunnelSocket ??
+          ((url) => new WebSocket(url) as unknown as TunnelSocketLike),
+        createSessionServer: () =>
+          createWebBridgeMcpServer({
+            browserController,
+            memoryRepository,
+          }),
+        logger,
+      });
+      tunnelClient.start();
+      logger.info('WebBridge remote tunnel client started', {
+        gatewayUrl: tunnelWsUrl,
+        deviceId: deviceCredentials.deviceId,
+        userId: deviceCredentials.userId,
+      });
+    }
+
     if (!daemonOnly) {
       stdioMcpServer = createWebBridgeMcpServer({
         browserController,
@@ -530,6 +580,9 @@ export async function startWebBridgeServer(
       logger.info('WebBridge Companion Daemon running', { ipcPath: config.ipcPath });
     }
   } catch (err) {
+    if (tunnelClient) {
+      await tunnelClient.stop().catch(() => {});
+    }
     if (stdioMcpServer) {
       await stdioMcpServer.close().catch(() => {});
     }
@@ -543,7 +596,11 @@ export async function startWebBridgeServer(
 
   return {
     mode: daemonOnly ? 'daemon' : 'standalone',
+    ...(tunnelClient ? { tunnelClient } : {}),
     async stop() {
+      if (tunnelClient) {
+        await tunnelClient.stop();
+      }
       if (stdioMcpServer) {
         await stdioMcpServer.close();
       }

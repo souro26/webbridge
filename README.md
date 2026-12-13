@@ -48,7 +48,14 @@ pnpm test:e2e
 ### Local Startup
 
 ```bash
+# 1. Start the Remote MCP Gateway (default: http://127.0.0.1:8787)
 pnpm dev:gateway
+
+# 2. Pair the Local Companion device (opens verification URL to approve in browser)
+node apps/mcp-server/dist/index.js --pair --gateway http://127.0.0.1:8787
+
+# 3. Start the Companion Daemon with the outbound WSS tunnel enabled
+WEBBRIDGE_GATEWAY_URL=http://127.0.0.1:8787 node apps/mcp-server/dist/index.js --daemon
 ```
 
 By default in non-production environments, the Gateway listens on `http://127.0.0.1:8787` with `SqliteControlPlaneStore` (`~/.webbridge/gateway.sqlite`) and `LocalDevIdentityProvider` (`WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH=true`). In `NODE_ENV=production`, `LocalDevIdentityProvider` is disabled and `WEBBRIDGE_GATEWAY_TOKEN_SECRET` is required.
