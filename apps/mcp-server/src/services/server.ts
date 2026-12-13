@@ -138,6 +138,16 @@ async function startStdioProxy(ipcPath: string, logger: Logger): Promise<WebBrid
 
   logger.info('Connected as stdio proxy to running WebBridge Companion Daemon', { ipcPath });
 
+  let stopped = false;
+
+  const cleanupListeners = () => {
+    process.stdin.off('data', onStdinData);
+    process.stdin.off('end', onStdinEnd);
+    socket.off('data', onSocketData);
+    socket.off('close', onSocketClose);
+    socket.off('error', onSocketError);
+  };
+
   const onStdinData = (chunk: Buffer) => {
     if (!socket.destroyed) {
       socket.write(chunk);
@@ -151,24 +161,31 @@ async function startStdioProxy(ipcPath: string, logger: Logger): Promise<WebBrid
   const onSocketData = (chunk: Buffer) => {
     process.stdout.write(chunk);
   };
+  const onSocketError = (err: Error) => {
+    logger.warn('Stdio proxy IPC socket error', { message: err.message });
+  };
   const onSocketClose = () => {
-    process.stdin.off('data', onStdinData);
-    process.stdin.off('end', onStdinEnd);
-    process.exit(0);
+    if (stopped) return;
+    stopped = true;
+    cleanupListeners();
+    // Flush any queued stdout chunks before exiting.
+    process.stdout.write('', () => {
+      process.exit(0);
+    });
   };
 
   process.stdin.on('data', onStdinData);
   process.stdin.on('end', onStdinEnd);
   socket.on('data', onSocketData);
+  socket.on('error', onSocketError);
   socket.on('close', onSocketClose);
 
   return {
     mode: 'proxy',
     async stop() {
-      process.stdin.off('data', onStdinData);
-      process.stdin.off('end', onStdinEnd);
-      socket.off('data', onSocketData);
-      socket.off('close', onSocketClose);
+      if (stopped) return;
+      stopped = true;
+      cleanupListeners();
       if (!socket.destroyed) {
         socket.end();
       }
@@ -244,39 +261,53 @@ export async function startWebBridgeServer(
     }
   });
 
-  await bridgeTransport.start();
-
-  const browserController = new TransportBrowserController(
-    bridgeTransport,
-    config.requestTimeoutMs,
-  );
-
   let ipcServer: LocalIpcServer | null = null;
-  if (enableIpc) {
-    ipcServer = new LocalIpcServer({
-      ipcPath: config.ipcPath,
-      createSessionServer: () =>
-        createWebBridgeMcpServer({
-          browserController,
-          memoryRepository,
-        }),
-      logger,
-    });
-    await ipcServer.start();
-  }
-
   let stdioMcpServer: McpServer | null = null;
-  if (!daemonOnly) {
-    stdioMcpServer = createWebBridgeMcpServer({
-      browserController,
-      memoryRepository,
-    });
 
-    const stdioTransport = new StdioServerTransport();
-    await stdioMcpServer.connect(stdioTransport);
-    logger.info('WebBridge MCP server connected via stdio');
-  } else {
-    logger.info('WebBridge Companion Daemon running', { ipcPath: config.ipcPath });
+  try {
+    await bridgeTransport.start();
+
+    const browserController = new TransportBrowserController(
+      bridgeTransport,
+      config.requestTimeoutMs,
+    );
+
+    if (enableIpc) {
+      ipcServer = new LocalIpcServer({
+        ipcPath: config.ipcPath,
+        maxFrameBytes: config.ipcMaxFrameBytes,
+        createSessionServer: () =>
+          createWebBridgeMcpServer({
+            browserController,
+            memoryRepository,
+          }),
+        logger,
+      });
+      await ipcServer.start();
+    }
+
+    if (!daemonOnly) {
+      stdioMcpServer = createWebBridgeMcpServer({
+        browserController,
+        memoryRepository,
+      });
+
+      const stdioTransport = new StdioServerTransport();
+      await stdioMcpServer.connect(stdioTransport);
+      logger.info('WebBridge MCP server connected via stdio');
+    } else {
+      logger.info('WebBridge Companion Daemon running', { ipcPath: config.ipcPath });
+    }
+  } catch (err) {
+    if (stdioMcpServer) {
+      await stdioMcpServer.close().catch(() => {});
+    }
+    if (ipcServer) {
+      await ipcServer.stop().catch(() => {});
+    }
+    await bridgeTransport.stop().catch(() => {});
+    dbHandle.close();
+    throw err;
   }
 
   return {

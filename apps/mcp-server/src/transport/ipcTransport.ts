@@ -1,13 +1,19 @@
 import fs from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport, TransportSendOptions } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { JSONRPCMessageSchema, type JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { DEFAULT_IPC_MAX_FRAME_BYTES } from '../config.js';
 import type { Logger } from '../logger.js';
+
+export interface IpcServerTransportOptions {
+  maxFrameBytes?: number;
+}
 
 /**
  * MCP SDK Transport backed by a node:net Socket using newline-delimited
- * JSON-RPC framing (matching StdioServerTransport).
+ * JSON-RPC framing (matching StdioServerTransport) with bounded frame size.
  */
 export class IpcServerTransport implements Transport {
   onmessage?: <T extends JSONRPCMessage>(message: T) => void;
@@ -17,8 +23,14 @@ export class IpcServerTransport implements Transport {
   private buffer = '';
   private started = false;
   private closed = false;
+  private readonly maxFrameBytes: number;
 
-  constructor(private readonly socket: net.Socket) {}
+  constructor(
+    private readonly socket: net.Socket,
+    options: IpcServerTransportOptions = {},
+  ) {
+    this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_IPC_MAX_FRAME_BYTES;
+  }
 
   async start(): Promise<void> {
     if (this.started) return;
@@ -26,15 +38,28 @@ export class IpcServerTransport implements Transport {
 
     this.socket.setEncoding('utf8');
     this.socket.on('data', (chunk: string) => {
+      if (this.closed) return;
+
       this.buffer += chunk;
+
       let newlineIdx = this.buffer.indexOf('\n');
       while (newlineIdx !== -1) {
         const line = this.buffer.slice(0, newlineIdx).replace(/\r$/, '');
         this.buffer = this.buffer.slice(newlineIdx + 1);
+        if (Buffer.byteLength(line, 'utf8') > this.maxFrameBytes) {
+          this.rejectOversizedFrame();
+          return;
+        }
         if (line.length > 0) {
           this.handleLine(line);
         }
+        if (this.closed) return;
         newlineIdx = this.buffer.indexOf('\n');
+      }
+
+      // Guard against fragmented/incomplete frames with no newline growing unboundedly.
+      if (Buffer.byteLength(this.buffer, 'utf8') > this.maxFrameBytes) {
+        this.rejectOversizedFrame();
       }
     });
 
@@ -45,6 +70,7 @@ export class IpcServerTransport implements Transport {
     this.socket.on('close', () => {
       if (!this.closed) {
         this.closed = true;
+        this.buffer = '';
         this.onclose?.();
       }
     });
@@ -67,7 +93,19 @@ export class IpcServerTransport implements Transport {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.buffer = '';
     this.socket.end();
+    this.onclose?.();
+  }
+
+  private rejectOversizedFrame(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.buffer = '';
+    this.onerror?.(
+      new Error(`IPC frame exceeds maximum allowed size (${this.maxFrameBytes} bytes)`),
+    );
+    this.socket.destroy();
     this.onclose?.();
   }
 
@@ -86,6 +124,7 @@ export interface LocalIpcServerOptions {
   ipcPath: string;
   createSessionServer: () => McpServer;
   logger: Logger;
+  maxFrameBytes?: number;
 }
 
 /**
@@ -94,6 +133,7 @@ export interface LocalIpcServerOptions {
  */
 export class LocalIpcServer {
   private server: net.Server | null = null;
+  private ownsSocket = false;
   private readonly sessions = new Set<{ server: McpServer; transport: IpcServerTransport }>();
 
   constructor(private readonly options: LocalIpcServerOptions) {}
@@ -101,11 +141,17 @@ export class LocalIpcServer {
   async start(): Promise<void> {
     if (this.server) return;
 
-    // On POSIX, remove stale socket file if no active server is listening.
-    if (process.platform !== 'win32' && fs.existsSync(this.options.ipcPath)) {
-      const alive = await probeLocalIpc(this.options.ipcPath);
-      if (!alive) {
-        fs.rmSync(this.options.ipcPath, { force: true });
+    if (process.platform !== 'win32') {
+      const dir = path.dirname(this.options.ipcPath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(dir, 0o700);
+
+      // Remove stale socket file only if no active server is listening.
+      if (fs.existsSync(this.options.ipcPath)) {
+        const alive = await probeLocalIpc(this.options.ipcPath);
+        if (!alive) {
+          fs.rmSync(this.options.ipcPath, { force: true });
+        }
       }
     }
 
@@ -116,6 +162,14 @@ export class LocalIpcServer {
 
       server.once('listening', () => {
         this.server = server;
+        this.ownsSocket = true;
+        if (process.platform !== 'win32') {
+          try {
+            fs.chmodSync(this.options.ipcPath, 0o600);
+          } catch {
+            // Best-effort; parent directory is already 0o700.
+          }
+        }
         this.options.logger.info('Local IPC server listening', {
           ipcPath: this.options.ipcPath,
         });
@@ -126,7 +180,11 @@ export class LocalIpcServer {
         reject(err);
       });
 
-      server.listen(this.options.ipcPath);
+      server.listen({
+        path: this.options.ipcPath,
+        readableAll: false,
+        writableAll: false,
+      });
     });
   }
 
@@ -150,13 +208,17 @@ export class LocalIpcServer {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
 
-    if (process.platform !== 'win32' && fs.existsSync(this.options.ipcPath)) {
+    // Only remove the socket file if this instance actually bound and owned it.
+    if (this.ownsSocket && process.platform !== 'win32' && fs.existsSync(this.options.ipcPath)) {
       fs.rmSync(this.options.ipcPath, { force: true });
     }
+    this.ownsSocket = false;
   }
 
   private async handleClient(socket: net.Socket): Promise<void> {
-    const transport = new IpcServerTransport(socket);
+    const transport = new IpcServerTransport(socket, {
+      maxFrameBytes: this.options.maxFrameBytes,
+    });
     const mcpServer = this.options.createSessionServer();
     const session = { server: mcpServer, transport };
     this.sessions.add(session);

@@ -5,6 +5,7 @@ import path from 'node:path';
 
 export const DEFAULT_BRIDGE_PORT = 37412;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+export const DEFAULT_IPC_MAX_FRAME_BYTES = 10 * 1024 * 1024;
 
 export function getDefaultBaseDir(): string {
   return path.join(os.homedir(), '.webbridge');
@@ -32,6 +33,7 @@ export interface ServerConfig {
   tokenFilePath: string;
   dbPath: string;
   ipcPath: string;
+  ipcMaxFrameBytes: number;
   requestTimeoutMs: number;
 }
 
@@ -62,6 +64,9 @@ export function loadConfig(): ServerConfig {
   );
 
   const resolvedPort = Number.isFinite(port) && port > 0 ? port : DEFAULT_BRIDGE_PORT;
+  const maxFrameBytes = Number(
+    process.env.WEBBRIDGE_IPC_MAX_FRAME_BYTES ?? String(DEFAULT_IPC_MAX_FRAME_BYTES),
+  );
 
   return {
     // Always bind to loopback interface only.
@@ -71,6 +76,10 @@ export function loadConfig(): ServerConfig {
     tokenFilePath,
     dbPath: process.env.WEBBRIDGE_DB_PATH ?? getDefaultDbPath(),
     ipcPath: process.env.WEBBRIDGE_IPC_PATH ?? getDefaultIpcPath(resolvedPort),
+    ipcMaxFrameBytes:
+      Number.isFinite(maxFrameBytes) && maxFrameBytes > 0
+        ? Math.floor(maxFrameBytes)
+        : DEFAULT_IPC_MAX_FRAME_BYTES,
     requestTimeoutMs:
       Number.isFinite(timeout) && timeout > 0 ? timeout : DEFAULT_REQUEST_TIMEOUT_MS,
   };

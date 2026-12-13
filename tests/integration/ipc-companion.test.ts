@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -229,4 +230,130 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
       'TRANSPORT_DISCONNECTED',
     );
   }, 20_000);
+
+  it('handles simultaneous daemon starts, failed startup cleanup, crash & restart, and daemon disconnect in stdio proxy', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-daemon-lifecycle-'));
+    tempDirs.push(dir);
+    const port = await getFreePort();
+    const ipcPath = getTestIpcPath('lifecycle');
+    const serverEntry = path.resolve(process.cwd(), 'apps/mcp-server/dist/index.js');
+
+    const env = {
+      ...process.env,
+      WEBBRIDGE_DB_PATH: path.join(dir, 'daemon.sqlite'),
+      WEBBRIDGE_TOKEN_PATH: path.join(dir, 'token'),
+      WEBBRIDGE_BRIDGE_PORT: String(port),
+      WEBBRIDGE_BRIDGE_TOKEN: 'daemon-lifecycle-token-1234',
+      WEBBRIDGE_IPC_PATH: ipcPath,
+    };
+
+    // 1. Spawn two --daemon processes simultaneously; one wins, the other exits with code 1
+    const d1 = spawn(process.execPath, [serverEntry, '--daemon'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const d2 = spawn(process.execPath, [serverEntry, '--daemon'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+
+    const exitPromises = [
+      new Promise<number | null>((resolve) => d1.once('exit', (code) => resolve(code))),
+      new Promise<number | null>((resolve) => d2.once('exit', (code) => resolve(code))),
+    ];
+
+    // Wait for IPC endpoint to become ready
+    let ready = false;
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const s = net.connect(ipcPath);
+          s.once('connect', () => {
+            s.end();
+            resolve();
+          });
+          s.once('error', reject);
+        });
+        ready = true;
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    expect(ready).toBe(true);
+
+    // One of the two daemons must have exited with code 1
+    const firstExit = await Promise.race(exitPromises);
+    expect(firstExit).toBe(1);
+    const winner = d1.exitCode === null ? d1 : d2;
+
+    // 2. Connect two concurrent stdio proxy clients to the winning daemon
+    const p1 = new Client({ name: 'proxy-1', version: '0.1.0' });
+    const p2 = new Client({ name: 'proxy-2', version: '0.1.0' });
+    clients.push(p1, p2);
+    await Promise.all([
+      p1.connect(new StdioClientTransport({ command: process.execPath, args: [serverEntry], env, stderr: 'pipe' })),
+      p2.connect(new StdioClientTransport({ command: process.execPath, args: [serverEntry], env, stderr: 'pipe' })),
+    ]);
+
+    expect((await p1.listTools()).tools).toHaveLength(13);
+    expect((await p2.listTools()).tools).toHaveLength(13);
+
+    // Client 1 disconnects cleanly -> Client 2 still works
+    await p1.close();
+    expect((await p2.callTool({ name: 'get_user_profile', arguments: {} })).isError).toBeFalsy();
+
+    // 3. Simulate daemon crash -> stdio proxy exits cleanly and daemon can be restarted on same port/ipcPath
+    winner.kill();
+    await new Promise<void>((resolve) => winner.once('exit', () => resolve()));
+
+    // Verify failed startup on an occupied port cleans up its SQLite handle cleanly
+    const freePort2 = await getFreePort();
+    const conflictRuntime = await startWebBridgeServer(
+      {
+        ...loadConfig(),
+        bridgePort: freePort2,
+        bridgeAuthToken: 'conflict-cleanup-token-1234',
+        dbPath: path.join(dir, 'cleanup-a.sqlite'),
+        tokenFilePath: path.join(dir, 'token'),
+        ipcPath: getTestIpcPath('cleanup-a'),
+      },
+      noopLogger,
+      { daemonOnly: true, enableIpc: true },
+    );
+    runtimes.push(conflictRuntime);
+
+    const cleanupDbPath = path.join(dir, 'cleanup-b.sqlite');
+    await expect(
+      startWebBridgeServer(
+        {
+          ...loadConfig(),
+          bridgePort: freePort2, // occupied -> fails bridgeTransport.start()
+          bridgeAuthToken: 'conflict-cleanup-token-1234',
+          dbPath: cleanupDbPath,
+          tokenFilePath: path.join(dir, 'token'),
+          ipcPath: getTestIpcPath('cleanup-b'),
+        },
+        noopLogger,
+        { daemonOnly: true, enableIpc: true },
+      ),
+    ).rejects.toMatchObject({ code: 'TRANSPORT_ERROR' });
+
+    // Because dbHandle was closed on failed startup, cleanup-b.sqlite can be deleted even on Windows!
+    fs.rmSync(cleanupDbPath, { force: true });
+
+    // 4. Restart daemon after crash on the original port + ipcPath + dbPath
+    const restarted = await startWebBridgeServer(
+      {
+        ...loadConfig(),
+        bridgePort: port,
+        bridgeAuthToken: 'daemon-lifecycle-token-1234',
+        dbPath: path.join(dir, 'daemon.sqlite'),
+        tokenFilePath: path.join(dir, 'token'),
+        ipcPath,
+      },
+      noopLogger,
+      { daemonOnly: true, enableIpc: true },
+    );
+    runtimes.push(restarted);
+
+    const p3 = new Client({ name: 'proxy-3', version: '0.1.0' });
+    clients.push(p3);
+    await p3.connect(new IpcClientTransport(ipcPath));
+    expect((await p3.listTools()).tools).toHaveLength(13);
+  }, 25_000);
 });
