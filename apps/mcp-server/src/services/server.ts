@@ -131,65 +131,268 @@ export function formatMcpClientConfigSnippet(
   );
 }
 
-async function startStdioProxy(ipcPath: string, logger: Logger): Promise<WebBridgeRuntime> {
-  const socket = await new Promise<net.Socket>((resolve, reject) => {
-    const sock = net.connect(ipcPath);
-    sock.once('connect', () => resolve(sock));
-    sock.once('error', (err) => reject(err));
-  });
+const REINIT_REQUEST_ID = '__webbridge_proxy_reinit__';
 
+export interface StdioProxyStreams {
+  stdin?: NodeJS.ReadableStream;
+  stdout?: NodeJS.WritableStream;
+  onExit?: (code: number) => void;
+}
+
+export async function startStdioProxy(
+  ipcPath: string,
+  logger: Logger,
+  streams: StdioProxyStreams = {},
+): Promise<WebBridgeRuntime> {
+  const stdin = streams.stdin ?? process.stdin;
+  const stdout = streams.stdout ?? process.stdout;
+  const onExit = streams.onExit ?? ((code: number) => process.exit(code));
+
+  const connectOnce = (): Promise<net.Socket> =>
+    new Promise<net.Socket>((resolve, reject) => {
+      const sock = net.connect(ipcPath);
+      sock.once('connect', () => resolve(sock));
+      sock.once('error', (err) => reject(err));
+    });
+
+  let activeSocket: net.Socket | null = await connectOnce();
   logger.info('Connected as stdio proxy to running WebBridge Companion Daemon', { ipcPath });
 
   let stopped = false;
+  let stdinEnded = false;
+  let readyForClientTraffic = true;
+  let reconnectTimer: NodeJS.Timeout | null = null;
+  let reconnectAttempt = 0;
 
-  const cleanupListeners = () => {
-    process.stdin.off('data', onStdinData);
-    process.stdin.off('end', onStdinEnd);
-    socket.off('data', onSocketData);
-    socket.off('close', onSocketClose);
-    socket.off('error', onSocketError);
+  let stdinBuffer = '';
+  let socketBuffer = '';
+  let cachedInitializeParams: unknown = null;
+  let hasCachedInitialize = false;
+  let clientInitialized = false;
+  let awaitingReinit = false;
+
+  const inFlightIds = new Set<string | number>();
+
+  const failInFlightRequests = () => {
+    if (inFlightIds.size === 0) return;
+    for (const id of inFlightIds) {
+      const errResp = JSON.stringify({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32000,
+          message: 'WebBridge Companion Daemon disconnected; reconnecting',
+        },
+      });
+      stdout.write(`${errResp}\n`);
+    }
+    inFlightIds.clear();
   };
 
-  const onStdinData = (chunk: Buffer) => {
-    if (!socket.destroyed) {
-      socket.write(chunk);
+  const scheduleReconnect = () => {
+    if (stopped || stdinEnded || reconnectTimer) return;
+    const delayMs = Math.min(1000, 100 * 2 ** Math.min(reconnectAttempt, 4));
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void attemptReconnect();
+    }, delayMs);
+  };
+
+  const attachSocket = (sock: net.Socket, isReconnect: boolean) => {
+    activeSocket = sock;
+    socketBuffer = '';
+    reconnectAttempt = 0;
+
+    if (isReconnect && hasCachedInitialize) {
+      readyForClientTraffic = false;
+      awaitingReinit = true;
+    } else {
+      readyForClientTraffic = true;
+      awaitingReinit = false;
+    }
+
+    const onSocketData = (chunk: Buffer) => {
+      socketBuffer += chunk.toString('utf8');
+      let newlineIdx = socketBuffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const rawLine = socketBuffer.slice(0, newlineIdx).replace(/\r$/, '');
+        socketBuffer = socketBuffer.slice(newlineIdx + 1);
+
+        if (rawLine.length > 0) {
+          let parsed: { id?: string | number; method?: string } | null = null;
+          try {
+            parsed = JSON.parse(rawLine) as { id?: string | number; method?: string };
+          } catch {
+            parsed = null;
+          }
+
+          if (awaitingReinit && parsed && parsed.id === REINIT_REQUEST_ID) {
+            awaitingReinit = false;
+            if (clientInitialized && !sock.destroyed) {
+              sock.write(
+                `${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`,
+              );
+            }
+            readyForClientTraffic = true;
+          } else {
+            if (parsed && parsed.id !== undefined && parsed.method === undefined) {
+              inFlightIds.delete(parsed.id);
+            }
+            stdout.write(`${rawLine}\n`);
+          }
+        }
+        newlineIdx = socketBuffer.indexOf('\n');
+      }
+    };
+
+    const onSocketError = (err: Error) => {
+      logger.warn('Stdio proxy IPC socket error', { message: err.message });
+    };
+
+    const onSocketClose = () => {
+      sock.off('data', onSocketData);
+      sock.off('error', onSocketError);
+      sock.off('close', onSocketClose);
+      if (activeSocket === sock) {
+        activeSocket = null;
+      }
+      readyForClientTraffic = false;
+      awaitingReinit = false;
+      failInFlightRequests();
+
+      if (stopped || stdinEnded) {
+        return;
+      }
+      logger.warn('Companion Daemon IPC disconnected; keeping stdio proxy alive and reconnecting');
+      scheduleReconnect();
+    };
+
+    sock.on('data', onSocketData);
+    sock.on('error', onSocketError);
+    sock.on('close', onSocketClose);
+
+    if (awaitingReinit && !sock.destroyed) {
+      sock.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: REINIT_REQUEST_ID,
+          method: 'initialize',
+          params: cachedInitializeParams ?? {},
+        })}\n`,
+      );
     }
   };
+
+  const attemptReconnect = async () => {
+    if (stopped || stdinEnded) return;
+    try {
+      const sock = await connectOnce();
+      if (stopped || stdinEnded) {
+        sock.destroy();
+        return;
+      }
+      logger.info('Stdio proxy reconnected to Companion Daemon', { ipcPath });
+      attachSocket(sock, true);
+    } catch {
+      scheduleReconnect();
+    }
+  };
+
+  const handleStdinLine = (line: string) => {
+    let parsed: { id?: string | number; method?: string; params?: unknown } | null = null;
+    try {
+      parsed = JSON.parse(line) as { id?: string | number; method?: string; params?: unknown };
+    } catch {
+      parsed = null;
+    }
+
+    if (parsed?.method === 'initialize') {
+      hasCachedInitialize = true;
+      cachedInitializeParams = parsed.params ?? {};
+    } else if (parsed?.method === 'notifications/initialized') {
+      clientInitialized = true;
+    }
+
+    const isRequest = parsed !== null && parsed.id !== undefined && parsed.method !== undefined;
+
+    // Strict fail-fast: never queue client requests while disconnected or reinitializing.
+    if (!activeSocket || activeSocket.destroyed || !readyForClientTraffic) {
+      if (isRequest && parsed?.id !== undefined) {
+        const errResp = JSON.stringify({
+          jsonrpc: '2.0',
+          id: parsed.id,
+          error: {
+            code: -32000,
+            message: awaitingReinit
+              ? 'WebBridge Companion Daemon reinitializing; please retry'
+              : 'WebBridge Companion Daemon disconnected; reconnecting',
+          },
+        });
+        stdout.write(`${errResp}\n`);
+      }
+      // Notifications arriving while disconnected/reinitializing are dropped without emitting a response.
+      return;
+    }
+
+    if (isRequest && parsed?.id !== undefined) {
+      inFlightIds.add(parsed.id);
+    }
+    activeSocket.write(`${line}\n`);
+  };
+
+  const onStdinData = (chunk: Buffer | string) => {
+    stdinBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    let newlineIdx = stdinBuffer.indexOf('\n');
+    while (newlineIdx !== -1) {
+      const line = stdinBuffer.slice(0, newlineIdx).replace(/\r$/, '');
+      stdinBuffer = stdinBuffer.slice(newlineIdx + 1);
+      if (line.length > 0) {
+        handleStdinLine(line);
+      }
+      newlineIdx = stdinBuffer.indexOf('\n');
+    }
+  };
+
+  const cleanupStdin = () => {
+    stdin.off('data', onStdinData);
+    stdin.off('end', onStdinEnd);
+  };
+
   const onStdinEnd = () => {
-    if (!socket.destroyed) {
-      socket.end();
-    }
-  };
-  const onSocketData = (chunk: Buffer) => {
-    process.stdout.write(chunk);
-  };
-  const onSocketError = (err: Error) => {
-    logger.warn('Stdio proxy IPC socket error', { message: err.message });
-  };
-  const onSocketClose = () => {
-    if (stopped) return;
+    stdinEnded = true;
     stopped = true;
-    cleanupListeners();
-    // Flush any queued stdout chunks before exiting.
-    process.stdout.write('', () => {
-      process.exit(0);
+    cleanupStdin();
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    inFlightIds.clear();
+    if (activeSocket && !activeSocket.destroyed) {
+      activeSocket.end();
+    }
+    stdout.write('', () => {
+      onExit(0);
     });
   };
 
-  process.stdin.on('data', onStdinData);
-  process.stdin.on('end', onStdinEnd);
-  socket.on('data', onSocketData);
-  socket.on('error', onSocketError);
-  socket.on('close', onSocketClose);
+  attachSocket(activeSocket, false);
+  stdin.on('data', onStdinData);
+  stdin.on('end', onStdinEnd);
 
   return {
     mode: 'proxy',
     async stop() {
       if (stopped) return;
       stopped = true;
-      cleanupListeners();
-      if (!socket.destroyed) {
-        socket.end();
+      cleanupStdin();
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      inFlightIds.clear();
+      if (activeSocket && !activeSocket.destroyed) {
+        activeSocket.end();
       }
       logger.info('WebBridge stdio proxy stopped');
     },

@@ -223,4 +223,32 @@ describe('Live MCP Server over stdio', () => {
     expect(stdout).toContain('"WEBBRIDGE_REQUEST_TIMEOUT_MS": "25000"');
     expect(stdout).not.toContain(secretToken);
   });
+
+  it('resolves @webbridge/* workspace packages when launched from an external working directory like Claude Desktop', async () => {
+    const sharedPkgPath = path.resolve('packages/shared/package.json');
+    const sharedPkg = JSON.parse(fs.readFileSync(sharedPkgPath, 'utf8')) as {
+      exports: Record<string, { import: string }>;
+    };
+    for (const entry of Object.values(sharedPkg.exports)) {
+      const resolvedTarget = path.resolve(path.dirname(sharedPkgPath), entry.import);
+      expect(fs.existsSync(resolvedTarget)).toBe(true);
+    }
+
+    for (const pkgName of ['shared', 'browser-core', 'memory-core']) {
+      const linkPath = path.resolve('apps/mcp-server/node_modules/@webbridge', pkgName);
+      expect(fs.existsSync(linkPath)).toBe(true);
+      expect(fs.existsSync(path.join(linkPath, 'dist/index.js'))).toBe(true);
+    }
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-ext-cwd-'));
+    tempDirs.push(dir);
+    const serverEntry = path.resolve('apps/mcp-server/dist/index.js');
+
+    const { stdout } = await execFileAsync(process.execPath, [serverEntry, '--setup'], {
+      cwd: dir,
+      env: { ...process.env },
+    });
+
+    expect(stdout).toContain('WebBridge Local MCP Setup');
+  });
 });

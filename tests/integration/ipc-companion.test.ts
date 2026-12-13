@@ -355,5 +355,22 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
     clients.push(p3);
     await p3.connect(new IpcClientTransport(ipcPath));
     expect((await p3.listTools()).tools).toHaveLength(18);
+
+    // Existing stdio proxy p2 must have stayed alive and reconnected to the restarted daemon
+    let p2Reconnected = false;
+    for (let i = 0; i < 30; i += 1) {
+      try {
+        const toolsAfterRestart = await p2.listTools();
+        if (toolsAfterRestart.tools.length === 18) {
+          p2Reconnected = true;
+          break;
+        }
+      } catch {
+        // Still reconnecting
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    expect(p2Reconnected).toBe(true);
+    expect((await p2.callTool({ name: 'get_user_profile', arguments: {} })).isError).toBeFalsy();
   }, 25_000);
 });
