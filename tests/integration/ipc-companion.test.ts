@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -36,11 +36,11 @@ async function getFreePort(): Promise<number> {
   });
 }
 
-function getTestIpcPath(tag: string): string {
+function getTestIpcPath(baseDir: string, tag: string): string {
   if (process.platform === 'win32') {
     return `\\\\.\\pipe\\webbridge-test-${tag}-${randomUUID()}`;
   }
-  return path.join(os.tmpdir(), `webbridge-test-${tag}-${randomUUID()}.sock`);
+  return path.join(baseDir, 'ipc', `${tag}.sock`);
 }
 
 class IpcClientTransport implements Transport {
@@ -101,8 +101,15 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
   const tempDirs: string[] = [];
   const runtimes: WebBridgeRuntime[] = [];
   const clients: Client[] = [];
+  const children: ChildProcess[] = [];
 
   afterEach(async () => {
+    while (children.length > 0) {
+      const child = children.pop();
+      if (child && child.exitCode === null) {
+        child.kill();
+      }
+    }
     while (clients.length > 0) {
       await clients.pop()?.close().catch(() => {});
     }
@@ -116,10 +123,10 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
   });
 
   it('serves multiple independent MCP sessions over Windows named pipe / Unix socket sharing one SQLite & bridge', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-ipc-test-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-ipc-'));
     tempDirs.push(dir);
     const port = await getFreePort();
-    const ipcPath = getTestIpcPath('multi');
+    const ipcPath = getTestIpcPath(dir, 'multi');
 
     const baseConfig = loadConfig();
     const runtime = await startWebBridgeServer(
@@ -180,10 +187,10 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
   }, 15_000);
 
   it('allows two spawned stdio MCP server processes to share one Companion without EADDRINUSE', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-stdio-ipc-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-stdio-'));
     tempDirs.push(dir);
     const port = await getFreePort();
-    const ipcPath = getTestIpcPath('stdio-proxy');
+    const ipcPath = getTestIpcPath(dir, 'stdio-proxy');
     const serverEntry = path.resolve(process.cwd(), 'apps/mcp-server/dist/index.js');
 
     const env = {
@@ -232,10 +239,10 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
   }, 20_000);
 
   it('handles simultaneous daemon starts, failed startup cleanup, crash & restart, and daemon disconnect in stdio proxy', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-daemon-lifecycle-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-life-'));
     tempDirs.push(dir);
     const port = await getFreePort();
-    const ipcPath = getTestIpcPath('lifecycle');
+    const ipcPath = getTestIpcPath(dir, 'lifecycle');
     const serverEntry = path.resolve(process.cwd(), 'apps/mcp-server/dist/index.js');
 
     const env = {
@@ -250,6 +257,7 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
     // 1. Spawn two --daemon processes simultaneously; one wins, the other exits with code 1
     const d1 = spawn(process.execPath, [serverEntry, '--daemon'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
     const d2 = spawn(process.execPath, [serverEntry, '--daemon'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    children.push(d1, d2);
 
     const exitPromises = [
       new Promise<number | null>((resolve) => d1.once('exit', (code) => resolve(code))),
@@ -310,7 +318,7 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
         bridgeAuthToken: 'conflict-cleanup-token-1234',
         dbPath: path.join(dir, 'cleanup-a.sqlite'),
         tokenFilePath: path.join(dir, 'token'),
-        ipcPath: getTestIpcPath('cleanup-a'),
+        ipcPath: getTestIpcPath(dir, 'ca'),
       },
       noopLogger,
       { daemonOnly: true, enableIpc: true },
@@ -326,7 +334,7 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
           bridgeAuthToken: 'conflict-cleanup-token-1234',
           dbPath: cleanupDbPath,
           tokenFilePath: path.join(dir, 'token'),
-          ipcPath: getTestIpcPath('cleanup-b'),
+          ipcPath: getTestIpcPath(dir, 'cb'),
         },
         noopLogger,
         { daemonOnly: true, enableIpc: true },

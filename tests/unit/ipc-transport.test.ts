@@ -124,22 +124,32 @@ describe('IpcServerTransport', () => {
 describe.runIf(process.platform !== 'win32')('POSIX IPC directory and socket security', () => {
   const noopLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 
-  it('rejects shared permissive directory without modifying its permissions', () => {
-    const tmpModeBefore = fs.statSync('/tmp').mode & 0o777;
-    expect(() => ensurePrivateIpcDirectory('/tmp/webbridge-unsafe.sock')).toThrow(
-      /too permissive/,
-    );
-    expect(fs.statSync('/tmp').mode & 0o777).toBe(tmpModeBefore);
-
+  it('rejects permissive directories owned by current user without modifying permissions', () => {
     const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-shared-'));
+    const worldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-world-'));
     try {
       fs.chmodSync(sharedDir, 0o755);
       expect(() => ensurePrivateIpcDirectory(path.join(sharedDir, 'companion.sock'))).toThrow(
         /too permissive/,
       );
       expect(fs.statSync(sharedDir).mode & 0o777).toBe(0o755);
+
+      fs.chmodSync(worldDir, 0o777);
+      expect(() => ensurePrivateIpcDirectory(path.join(worldDir, 'companion.sock'))).toThrow(
+        /too permissive/,
+      );
+      expect(fs.statSync(worldDir).mode & 0o777).toBe(0o777);
+
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const tmpModeBefore = fs.statSync('/tmp').mode & 0o777;
+        expect(() => ensurePrivateIpcDirectory('/tmp/webbridge-unsafe.sock')).toThrow(
+          /must be owned by the current user/,
+        );
+        expect(fs.statSync('/tmp').mode & 0o777).toBe(tmpModeBefore);
+      }
     } finally {
       fs.rmSync(sharedDir, { recursive: true, force: true });
+      fs.rmSync(worldDir, { recursive: true, force: true });
     }
   });
 
