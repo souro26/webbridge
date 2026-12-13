@@ -102,7 +102,10 @@ export function validateSameOriginRequest(
     } catch {
       return false;
     }
-  } else if (typeof req.headers.referer === 'string') {
+    return true;
+  }
+
+  if (typeof req.headers.referer === 'string') {
     try {
       const parsed = new URL(req.headers.referer.trim());
       if (parsed.origin !== expectedOrigin) {
@@ -111,7 +114,9 @@ export function validateSameOriginRequest(
     } catch {
       return false;
     }
+    return true;
   }
 
-  return true;
+  // Reject state-changing browser requests that omit both Origin and Referer.
+  return false;
 }

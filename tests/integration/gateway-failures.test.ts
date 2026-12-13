@@ -62,6 +62,7 @@ async function setupPairedToken(
     headers: {
       'Content-Type': 'application/json',
       'x-webbridge-dev-user': userId,
+      Origin: gatewayUrl,
       Cookie: pairCookie,
     },
     body: JSON.stringify({ pairingCode, csrf_token: pairCsrf }),
@@ -295,7 +296,7 @@ describe('Remote MCP Gateway failure and resilience tests', () => {
 
     const revokeRes = await fetch(`${gatewayUrl}/api/devices/dev-fail/revoke`, {
       method: 'POST',
-      headers: { 'x-webbridge-dev-user': 'user-fail' },
+      headers: { 'x-webbridge-dev-user': 'user-fail', Origin: gatewayUrl },
     });
     expect(revokeRes.status).toBe(200);
     await waitFor(() => !gateway.tunnelManager.isDeviceConnected('dev-fail'));

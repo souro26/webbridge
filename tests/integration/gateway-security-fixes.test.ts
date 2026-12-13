@@ -230,12 +230,25 @@ describe('Gateway security review regression tests', () => {
     const csrfToken = /name="csrf_token" value="([^"]+)"/.exec(html)![1]!;
     const cookie = (pairGet.headers.get('set-cookie') ?? '').split(';')[0]!;
 
+    // Missing both Origin and Referer -> 403
+    const missingOriginReferer = await fetch(`${gatewayUrl}/api/pairing/approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-webbridge-dev-user': 'user-csrf',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ pairingCode, csrf_token: csrfToken }),
+    });
+    expect(missingOriginReferer.status).toBe(403);
+
     // Missing CSRF token -> 403
     const missingCsrf = await fetch(`${gatewayUrl}/api/pairing/approve`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-webbridge-dev-user': 'user-csrf',
+        Origin: gatewayUrl,
         Cookie: cookie,
       },
       body: JSON.stringify({ pairingCode }),
@@ -248,6 +261,7 @@ describe('Gateway security review regression tests', () => {
       headers: {
         'Content-Type': 'application/json',
         'x-webbridge-dev-user': 'user-csrf',
+        Origin: gatewayUrl,
         Cookie: cookie,
       },
       body: JSON.stringify({ pairingCode, csrf_token: 'wrong-token' }),
@@ -273,6 +287,7 @@ describe('Gateway security review regression tests', () => {
       headers: {
         'Content-Type': 'application/json',
         'x-webbridge-dev-user': 'user-csrf',
+        Origin: gatewayUrl,
         Cookie: `wb_pairing_csrf=${encodeURIComponent(expiredCsrf)}`,
       },
       body: JSON.stringify({ pairingCode, csrf_token: expiredCsrf }),
@@ -310,19 +325,20 @@ describe('Gateway security review regression tests', () => {
       headers: {
         'Content-Type': 'application/json',
         'x-webbridge-dev-user': 'user-other',
+        Origin: gatewayUrl,
         Cookie: cookie,
       },
       body: JSON.stringify({ pairingCode, csrf_token: csrfToken }),
     });
     expect(wrongUser.status).toBe(403);
 
-    // Valid authenticated approval succeeds and binds owner
+    // Valid authenticated approval succeeds (with same-origin Referer) and binds owner
     const okRes = await fetch(`${gatewayUrl}/api/pairing/approve`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-webbridge-dev-user': 'user-csrf',
-        Origin: gatewayUrl,
+        Referer: `${gatewayUrl}/pair`,
         Cookie: cookie,
       },
       body: JSON.stringify({ pairingCode, csrf_token: csrfToken }),
@@ -337,6 +353,7 @@ describe('Gateway security review regression tests', () => {
       headers: {
         'Content-Type': 'application/json',
         'x-webbridge-dev-user': 'user-csrf',
+        Origin: gatewayUrl,
         Cookie: cookie,
       },
       body: JSON.stringify({ pairingCode, csrf_token: csrfToken }),

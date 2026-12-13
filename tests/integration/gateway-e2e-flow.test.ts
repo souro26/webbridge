@@ -106,6 +106,7 @@ async function pairAndAuthorizeUser(
     headers: {
       'Content-Type': 'application/json',
       'x-webbridge-dev-user': userId,
+      Origin: gatewayUrl,
       Cookie: pairCookie,
     },
     body: JSON.stringify({ pairingCode: startJson.pairingCode, csrf_token: pairCsrf }),
