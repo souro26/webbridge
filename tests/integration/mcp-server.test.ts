@@ -75,11 +75,16 @@ describe('Live MCP Server over stdio', () => {
       'browser_new_window',
       'browser_screenshot',
       'browser_type',
+      'delete_memory',
+      'delete_style_example',
+      'delete_user_profile',
       'get_relevant_context',
       'get_style_examples',
       'get_user_profile',
+      'save_preference',
       'save_user_feedback',
       'update_memory',
+      'upsert_user_profile',
     ]);
 
     // Save feedback -> stages pending memory -> approve -> retrieve via MCP

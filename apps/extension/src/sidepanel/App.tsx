@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { BridgeStatus, MemoryEntry, StyleExample, UserProfile } from '@webbridge/shared';
+import type {
+  BridgeStatus,
+  ClientMemoryAction,
+  MemoryEntry,
+  StyleExample,
+  UserProfile,
+} from '@webbridge/shared';
 import {
   CONNECTION_STATE_COLORS,
   CONNECTION_STATE_LABELS,
   DEFAULT_BRIDGE_STATUS,
   getConnectionGuidance,
 } from '../shared/bridgeStatus';
+import { SecurityControls } from '../shared/SecurityControls';
 
 interface MemoryOverview {
   profile: UserProfile | null;
@@ -15,7 +22,7 @@ interface MemoryOverview {
 }
 
 function sendMemoryRequest<T>(
-  action: 'memory_overview' | 'memory_save_feedback' | 'memory_update' | 'memory_delete',
+  action: ClientMemoryAction,
   payload: Record<string, unknown> = {},
 ): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -43,6 +50,13 @@ export function App() {
   const [originalContent, setOriginalContent] = useState('');
   const [revisedContent, setRevisedContent] = useState('');
 
+  const [displayNameInput, setDisplayNameInput] = useState('');
+  const [backgroundInput, setBackgroundInput] = useState('');
+  const [writingStyleInput, setWritingStyleInput] = useState('');
+  const [toneInput, setToneInput] = useState('');
+  const [formattingInput, setFormattingInput] = useState('');
+  const [profileNotice, setProfileNotice] = useState<string | null>(null);
+
   const loadAll = useCallback(async () => {
     chrome.runtime.sendMessage({ type: 'get_bridge_status' }, async (reply?: BridgeStatus) => {
       if (reply) setStatus(reply);
@@ -53,6 +67,11 @@ export function App() {
       try {
         const data = await sendMemoryRequest<MemoryOverview>('memory_overview');
         setOverview(data);
+        setDisplayNameInput(data.profile?.displayName ?? '');
+        setBackgroundInput(data.profile?.professionalBackground ?? '');
+        setWritingStyleInput(data.profile?.writingStyle ?? '');
+        setToneInput(data.profile?.tone ?? '');
+        setFormattingInput(data.profile?.formattingPreferences ?? '');
         setError(null);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load memory');
@@ -106,6 +125,43 @@ export function App() {
     }
   };
 
+  const handleDeleteExample = async (id: string) => {
+    try {
+      await sendMemoryRequest('example_delete', { id });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete example');
+    }
+  };
+
+  const handleSaveProfile = async () => {
+    setProfileNotice(null);
+    try {
+      await sendMemoryRequest('profile_upsert', {
+        displayName: displayNameInput.trim() || null,
+        professionalBackground: backgroundInput.trim() || null,
+        writingStyle: writingStyleInput.trim() || null,
+        tone: toneInput.trim() || null,
+        formattingPreferences: formattingInput.trim() || null,
+      });
+      setProfileNotice('Profile saved.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save profile');
+    }
+  };
+
+  const handleDeleteProfile = async () => {
+    setProfileNotice(null);
+    try {
+      await sendMemoryRequest('profile_delete', {});
+      setProfileNotice('Profile deleted.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete profile');
+    }
+  };
+
   const handleSaveExample = async () => {
     if (!originalContent.trim() || !revisedContent.trim()) return;
     try {
@@ -128,7 +184,7 @@ export function App() {
       style={{ border: '1px solid #ddd', borderRadius: 6, padding: 8, marginBottom: 8 }}
     >
       <div style={{ fontSize: 11, color: '#666', marginBottom: 4 }}>
-        {mem.category} · {mem.approvalStatus}
+        {mem.category} · {mem.approvalStatus} · {mem.provenance}
       </div>
       {editingId === mem.id ? (
         <div style={{ display: 'grid', gap: 6 }}>
@@ -209,6 +265,10 @@ export function App() {
         </p>
       )}
 
+      <div style={{ marginTop: 12 }}>
+        <SecurityControls />
+      </div>
+
       {overview && (
         <>
           <section style={{ marginTop: 14 }}>
@@ -217,6 +277,63 @@ export function App() {
               Approved: <strong>{overview.approvedMemories.length}</strong> · Pending:{' '}
               <strong>{overview.pendingMemories.length}</strong> · Examples:{' '}
               <strong>{overview.examples.length}</strong>
+            </div>
+          </section>
+
+          <section style={{ marginTop: 14, border: '1px solid #e5e7eb', borderRadius: 6, padding: 10 }}>
+            <h2 style={{ fontSize: 14, margin: '0 0 6px' }}>Local Profile (Optional)</h2>
+            <p style={{ fontSize: 11, color: '#6b7280', margin: '0 0 8px' }}>
+              All fields are optional. Browser automation works without filling this out.
+            </p>
+            <div style={{ display: 'grid', gap: 6 }}>
+              <input
+                type="text"
+                aria-label="Profile Display Name"
+                value={displayNameInput}
+                onChange={(e) => setDisplayNameInput(e.target.value)}
+                placeholder="Display name (optional)"
+              />
+              <textarea
+                rows={2}
+                aria-label="Profile Professional Background"
+                value={backgroundInput}
+                onChange={(e) => setBackgroundInput(e.target.value)}
+                placeholder="Professional background (optional)"
+              />
+              <input
+                type="text"
+                aria-label="Profile Writing Style"
+                value={writingStyleInput}
+                onChange={(e) => setWritingStyleInput(e.target.value)}
+                placeholder="Writing style (e.g. direct, concise)"
+              />
+              <input
+                type="text"
+                aria-label="Profile Tone"
+                value={toneInput}
+                onChange={(e) => setToneInput(e.target.value)}
+                placeholder="Tone (e.g. professional, warm)"
+              />
+              <input
+                type="text"
+                aria-label="Profile Formatting Preferences"
+                value={formattingInput}
+                onChange={(e) => setFormattingInput(e.target.value)}
+                placeholder="Formatting preferences (e.g. bullet points)"
+              />
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button type="button" onClick={() => void handleSaveProfile()}>
+                  Save Profile
+                </button>
+                {overview.profile && (
+                  <button type="button" onClick={() => void handleDeleteProfile()}>
+                    Delete Profile
+                  </button>
+                )}
+              </div>
+              {profileNotice && (
+                <div style={{ fontSize: 11, color: '#047857' }}>{profileNotice}</div>
+              )}
             </div>
           </section>
 
@@ -283,6 +400,11 @@ export function App() {
                     <div style={{ fontSize: 11, color: '#666' }}>{ex.taskCategory}</div>
                     <div style={{ fontSize: 12, marginTop: 4 }}>
                       <strong>Revised:</strong> {ex.revisedContent}
+                    </div>
+                    <div style={{ marginTop: 6 }}>
+                      <button type="button" onClick={() => void handleDeleteExample(ex.id)}>
+                        Delete Example
+                      </button>
                     </div>
                   </li>
                 ))}

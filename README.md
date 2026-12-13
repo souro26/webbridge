@@ -1,22 +1,74 @@
 # WebBridge
 
-Model-agnostic browser automation and local-first personal context platform exposed over the Model Context Protocol (MCP).
+Local-first browser automation bridge and personal context manager exposed over the Model Context Protocol (MCP).
 
 ## Workspace Structure
 
-- `apps/mcp-server` — Node.js MCP server (`stdio`) + localhost WebSocket bridge (`127.0.0.1`)
-- `apps/extension` — Chrome Manifest V3 extension (React + Vite)
-- `packages/shared` — Shared TypeScript types, Zod tool/protocol schemas, structured errors
+- `apps/mcp-server` — Node.js MCP server (`stdio`), single-owner Companion Daemon (`127.0.0.1` WebSocket + local IPC), and SQLite memory repository
+- `apps/extension` — Chrome Manifest V3 extension (React + Vite) with Popup and Sidepanel UI
+- `packages/shared` — Shared TypeScript types, Zod tool/protocol schemas, and structured errors
 - `packages/browser-core` — Transport-agnostic `BrowserTransport` & `TransportBrowserController`
-- `packages/memory-core` — SQLite + Drizzle ORM schema and `SqliteMemoryRepository`
-- `tests/` — Vitest unit/integration tests and Playwright E2E configuration
-- `docs/` — Engineering documentation (`PRD.md`, `ARCHITECTURE.md`, `DATABASE.md`, `SECURITY.md`, `API.md`, `IMPLEMENTATION_PLAN.md`, `ADR/`)
+- `packages/memory-core` — SQLite + Drizzle ORM schema, migrations, deterministic preference extractor, and owner-scoped `SqliteMemoryRepository`
+- `tests/` — Vitest unit/integration tests and Playwright E2E tests
+- `docs/` — Architecture, database, API, and security design documents
 
-## Commands
+## Installation & Build
+
+Requires Node.js >= 22 and pnpm >= 9:
 
 ```bash
 pnpm install
 pnpm typecheck
 pnpm build
 pnpm test
+pnpm test:e2e
 ```
+
+## Extension & MCP Client Setup
+
+1. Build the workspace (`pnpm build`).
+2. Open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked** pointing to `apps/extension/dist`.
+3. Generate or inspect your local setup snippet and token path:
+   ```bash
+   node apps/mcp-server/dist/index.js --setup
+   ```
+4. Copy the generated bridge token from `~/.webbridge/bridge-token` (or your `WEBBRIDGE_TOKEN_PATH`) into the WebBridge extension popup and click **Save & Connect**.
+5. Add the MCP server snippet from `--setup` (or the extension popup) to your MCP client config (e.g. Claude Desktop or Cursor).
+
+## Daemon Lifecycle & Token Pairing
+
+- **Single-Owner Companion Daemon**: The first `webbridge` process binds `127.0.0.1:37412` (WebSocket) and opens the SQLite database, while also listening on a private local IPC endpoint (Windows named pipe `\\.\pipe\webbridge-companion-...` or POSIX `0700` directory socket `0600`). Subsequent MCP client processes attach as thin `stdio`-to-IPC proxies without `EADDRINUSE` or SQLite lock conflicts.
+- **Token Pairing**: A cryptographically random 32-byte hex token is generated on first run and stored with `0600` permissions. The extension must authenticate via `auth_hello` within 5 seconds using constant-time (`timingSafeEqual`) comparison before any bridge requests are accepted.
+
+## Security Controls
+
+### Website & Tab Access Permissions
+- **Deny by default**: Unconfigured websites are denied (`PERMISSION_DENIED`) until explicitly allowed in the WebBridge Popup or Sidepanel.
+- **Restricted URLs**: `chrome://`, `chrome-extension://`, `file://`, `about:`, `devtools://`, and `javascript:` URLs are always blocked.
+- **Tab Isolation**: `browser_get_tabs` only returns tabs matching allowed sites. All browser tools (`get_tabs`, `new_tab`, `new_window`, `navigate`, `get_page`, `click`, `type`, `screenshot`) enforce the same site policy.
+- **Immediate Revocation**: Removing or blocking a site rule in the extension UI takes effect immediately.
+- **Manifest `host_permissions`**: `<all_urls>` is retained solely because Chrome MV3 `chrome.tabs.captureVisibleTab()` requires `<all_urls>` when invoked from a background service worker; access is still gated by `SitePermissionManager` in the extension background.
+
+### Out-of-Band Human Approval
+- Sensitive clicks (form submissions, payments/purchases, deletions, sending emails/messages, publishing, account/permission changes) are blocked with `CONFIRMATION_REQUIRED`.
+- AI clients **cannot** self-authorize via `confirmed: true` or any MCP tool.
+- The user must review the target website, element, and consequences in the WebBridge extension UI and click **Approve Once** (or **Reject**).
+- Approvals are bound to the exact `(action, tabId, origin, elementFingerprint)`, expire after 60 seconds, are single-use, and are invalidated if the tab closes or navigates.
+
+### Sensitive-Field & Prompt-Injection Defenses
+- `browser_type` blocks password, hidden, OTP/2FA, CVV/CVC, payment card, bank credential, and sensitive government/personal ID fields (`SENSITIVE_FIELD_BLOCKED`).
+- `browser_get_page` tags all extracted content with `contentTrust: "untrusted_webpage_content"` and a security notice. Arbitrary JS execution from MCP or webpages is never supported.
+
+## Memory, Profiles & Limitations
+
+- **Owner-Scoped Storage**: All `user_profile`, `memories`, `examples`, and `memory_events` rows are scoped by `owner_id`. In local daemon mode, WebBridge operates in single-user local mode (`local-owner`) because a local stdio/WebSocket daemon does not authenticate multiple distinct OS/cloud users.
+- **Optional Profile**: Personal profile fields (`displayName`, `professionalBackground`) are optional and separated from writing/formatting preferences. Browser automation works with an empty profile.
+- **Approval & Deletion**: Inferred preferences (`user_correction`) require explicit approval in the Sidepanel before retrieval. Directly stated preferences (`save_preference`) do not fabricate before/after style examples. Users can inspect, edit, approve, reject, and delete profiles, memories, and examples.
+- **Deterministic Extractor Limits**: `DeterministicPreferenceExtractor` uses local regex/structural heuristics (filler words, bullet lists, length reduction, intensifiers) with no external LLM calls; nuanced edits may require manual preference entry.
+- **Security Boundary**: WebBridge protects against untrusted webpages and overreaching AI tool calls, not against a compromised local OS user account with direct filesystem access to `~/.webbridge/`.
+
+## Troubleshooting
+
+- **Extension shows "Server unavailable"**: Start your MCP client (or run `node apps/mcp-server/dist/index.js --daemon`) and verify the port matches `WEBBRIDGE_BRIDGE_PORT` (default `37412`).
+- **Extension shows "Authentication failed"**: Re-copy the token from `~/.webbridge/bridge-token` into the popup and click **Save & Connect**.
+- **`PERMISSION_DENIED` on a page**: Add the site's host (e.g. `example.com` or `127.0.0.1:3000`) as **Allow** in the WebBridge Popup or Sidepanel.

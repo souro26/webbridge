@@ -81,6 +81,8 @@ export const BrowserGetPageOutputSchema = z.object({
   html: z.string().optional(),
   elements: z.array(SemanticElementSchema).optional(),
   extractedAt: z.string().datetime(),
+  contentTrust: z.literal('untrusted_webpage_content').optional(),
+  securityNotice: z.string().optional(),
 });
 
 export const BrowserClickInputSchema = z.object({
@@ -88,7 +90,6 @@ export const BrowserClickInputSchema = z.object({
   selector: z.string().min(1).optional().describe('CSS selector of the element to click'),
   elementId: z.string().min(1).optional().describe('Semantic elementId returned by browser_get_page'),
   text: z.string().min(1).optional().describe('Visible text or accessible label of the element to click'),
-  confirmed: z.boolean().optional().default(false).describe('Must be true for sensitive form submissions or irreversible actions'),
 });
 
 export const BrowserClickOutputSchema = z.object({

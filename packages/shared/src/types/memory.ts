@@ -18,9 +18,13 @@ export type MemoryEventType =
   | 'deleted'
   | 'retrieved';
 
+export type MemoryProvenance = 'explicit_statement' | 'inferred_from_edit' | 'user_profile';
+
 export interface UserProfile {
   id: string;
+  ownerId: string;
   displayName?: string;
+  professionalBackground?: string;
   writingStyle?: string;
   tone?: string;
   formattingPreferences?: string;
@@ -30,10 +34,12 @@ export interface UserProfile {
 
 export interface MemoryEntry {
   id: string;
+  ownerId: string;
   category: MemoryCategory;
   content: string;
   confidence: number;
   source: MemorySource;
+  provenance: MemoryProvenance;
   approvalStatus: ApprovalStatus;
   createdAt: string;
   updatedAt: string;
@@ -41,6 +47,7 @@ export interface MemoryEntry {
 
 export interface StyleExample {
   id: string;
+  ownerId: string;
   taskCategory: string;
   originalContent: string;
   revisedContent: string;
@@ -49,6 +56,7 @@ export interface StyleExample {
 
 export interface MemoryEvent {
   id: string;
+  ownerId: string;
   eventType: MemoryEventType;
   memoryId?: string;
   metadata?: Record<string, unknown>;

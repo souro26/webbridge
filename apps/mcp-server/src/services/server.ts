@@ -12,6 +12,7 @@ import {
 import {
   SaveUserFeedbackInputSchema,
   UpdateMemoryInputSchema,
+  UpsertUserProfileInputSchema,
   WebBridgeError,
 } from '@webbridge/shared';
 import {
@@ -257,6 +258,25 @@ export async function startWebBridgeServer(
         }
         await memoryRepository.deleteMemory(id);
         return { deleted: true, id };
+      }
+      case 'example_delete': {
+        const id = typeof payload.id === 'string' ? payload.id : '';
+        if (!id) {
+          throw new WebBridgeError('VALIDATION_ERROR', 'Example id is required');
+        }
+        await memoryRepository.deleteStyleExample(id);
+        return { deleted: true, id };
+      }
+      case 'profile_upsert': {
+        const parsed = UpsertUserProfileInputSchema.safeParse(payload);
+        if (!parsed.success) {
+          throw new WebBridgeError('VALIDATION_ERROR', 'Invalid profile payload');
+        }
+        return { profile: await memoryRepository.upsertUserProfile(parsed.data) };
+      }
+      case 'profile_delete': {
+        await memoryRepository.deleteUserProfile();
+        return { deleted: true };
       }
     }
   });

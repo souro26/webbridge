@@ -8,21 +8,88 @@ import {
   BrowserScreenshotInputSchema,
   BrowserTypeInputSchema,
   ClientMemoryActionSchema,
+  WebBridgeError,
   type BridgeRequestMessage,
   type BridgeResponseMessage,
   type ErrorCode,
+  type SitePermissionConfig,
   type TabInfo,
   type WindowInfo,
 } from '@webbridge/shared';
+import { ApprovalManager, buildElementFingerprint } from './approvalManager';
 import {
   BridgeConnectionManager,
   type BridgeSettings,
   type SocketLike,
 } from './connectionManager';
+import { DEFAULT_SITE_PERMISSION_CONFIG, SitePermissionManager } from './sitePermissions';
 
 const DEFAULT_PORT = 37412;
 const NAVIGATION_WAIT_MS = 10_000;
 const KEEPALIVE_ALARM_NAME = 'webbridge_bridge_keepalive';
+const SITE_PERMISSIONS_STORAGE_KEY = 'sitePermissions';
+
+const approvalManager = new ApprovalManager();
+const sitePermissions = new SitePermissionManager(DEFAULT_SITE_PERMISSION_CONFIG);
+let sitePermissionsLoaded = false;
+
+async function loadSitePermissions(): Promise<void> {
+  if (sitePermissionsLoaded) return;
+  const stored = await chrome.storage.local.get([SITE_PERMISSIONS_STORAGE_KEY]);
+  const raw = stored[SITE_PERMISSIONS_STORAGE_KEY] as Partial<SitePermissionConfig> | undefined;
+  if (raw && Array.isArray(raw.rules)) {
+    sitePermissions.setConfig({
+      defaultPolicy:
+        raw.defaultPolicy === 'prompt_or_block' ? 'prompt_or_block' : 'allow_explicit_only',
+      rules: raw.rules,
+    });
+  }
+  sitePermissionsLoaded = true;
+}
+
+async function saveSitePermissions(config: SitePermissionConfig): Promise<void> {
+  sitePermissions.setConfig(config);
+  sitePermissionsLoaded = true;
+  await chrome.storage.local.set({ [SITE_PERMISSIONS_STORAGE_KEY]: config });
+}
+
+function broadcastApprovalsChanged(): void {
+  const approvals = approvalManager.listVisible();
+  const pendingCount = approvals.filter((a) => a.status === 'pending').length;
+  void chrome.action?.setBadgeText?.({ text: pendingCount > 0 ? String(pendingCount) : '' });
+  void chrome.action?.setBadgeBackgroundColor?.({ color: '#d97706' });
+  chrome.runtime.sendMessage({ type: 'approvals_changed', approvals }).catch(() => {
+    // Popup or sidepanel may not be open; ignore.
+  });
+}
+
+async function ensureSiteAccess(
+  rawUrl: string | undefined,
+): Promise<{ ok: true; origin: string } | { ok: false; message: string }> {
+  await loadSitePermissions();
+  const check = sitePermissions.checkUrl(rawUrl);
+  if (!check.allowed || !check.origin) {
+    return { ok: false, message: check.reason };
+  }
+
+  if (chrome.permissions?.contains) {
+    try {
+      const hasHostPerm = await chrome.permissions.contains({
+        origins: [`${check.origin}/*`],
+      });
+      if (!hasHostPerm) {
+        return {
+          ok: false,
+          message: `Chrome host permission is not granted for ${check.origin}.`,
+        };
+      }
+    } catch {
+      // Ignore if permissions API is unavailable in a test stub.
+    }
+  }
+
+  return { ok: true, origin: check.origin };
+}
 
 async function getSettings(): Promise<BridgeSettings> {
   const stored = await chrome.storage.local.get(['bridgePort', 'bridgeToken']);
@@ -186,11 +253,27 @@ async function sendMessageToTab(
     return (await chrome.tabs.sendMessage(tabId, message)) as Record<string, unknown>;
   } catch {
     // Content script may not be injected yet on already-open tabs; inject and retry once.
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['content.js'],
-    });
-    return (await chrome.tabs.sendMessage(tabId, message)) as Record<string, unknown>;
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['content.js'],
+      });
+    } catch (injectErr) {
+      const detail = injectErr instanceof Error ? injectErr.message : String(injectErr);
+      throw new WebBridgeError(
+        'EXTENSION_ERROR',
+        `Unable to inject WebBridge content script into tab ${tabId}: ${detail}`,
+      );
+    }
+    try {
+      return (await chrome.tabs.sendMessage(tabId, message)) as Record<string, unknown>;
+    } catch (retryErr) {
+      const detail = retryErr instanceof Error ? retryErr.message : String(retryErr);
+      throw new WebBridgeError(
+        'EXTENSION_ERROR',
+        `Content script did not respond on tab ${tabId} after injection: ${detail}`,
+      );
+    }
   }
 }
 
@@ -201,10 +284,19 @@ async function handleGetTabs(ws: WebSocket, req: BridgeRequestMessage): Promise<
     return;
   }
 
+  await loadSitePermissions();
   const queryInfo: chrome.tabs.QueryInfo =
     parsed.data.windowId !== undefined ? { windowId: parsed.data.windowId } : {};
   const chromeTabs = await chrome.tabs.query(queryInfo);
-  const tabs = chromeTabs.map(mapChromeTab).filter((tab): tab is TabInfo => tab !== null);
+  const tabs: TabInfo[] = [];
+  for (const chromeTab of chromeTabs) {
+    const mapped = mapChromeTab(chromeTab);
+    if (!mapped) continue;
+    const access = sitePermissions.checkUrl(mapped.url);
+    if (access.allowed) {
+      tabs.push(mapped);
+    }
+  }
   sendSuccess(ws, req, { tabs });
 }
 
@@ -220,6 +312,11 @@ async function handleNewTab(ws: WebSocket, req: BridgeRequestMessage): Promise<v
     const check = validateHttpUrl(parsed.data.url);
     if (!check.ok) {
       sendError(ws, req, 'VALIDATION_ERROR', check.message);
+      return;
+    }
+    const access = await ensureSiteAccess(check.url);
+    if (!access.ok) {
+      sendError(ws, req, 'PERMISSION_DENIED', access.message);
       return;
     }
     validatedUrl = check.url;
@@ -255,6 +352,11 @@ async function handleNewWindow(ws: WebSocket, req: BridgeRequestMessage): Promis
     const check = validateHttpUrl(parsed.data.url);
     if (!check.ok) {
       sendError(ws, req, 'VALIDATION_ERROR', check.message);
+      return;
+    }
+    const access = await ensureSiteAccess(check.url);
+    if (!access.ok) {
+      sendError(ws, req, 'PERMISSION_DENIED', access.message);
       return;
     }
     validatedUrl = check.url;
@@ -299,10 +401,28 @@ async function handleNavigate(ws: WebSocket, req: BridgeRequestMessage): Promise
     return;
   }
 
+  const destAccess = await ensureSiteAccess(urlCheck.url);
+  if (!destAccess.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', destAccess.message);
+    return;
+  }
+
   const target = await resolveTargetTab(parsed.data.tabId);
   if (!target?.id) {
     sendError(ws, req, 'TAB_NOT_FOUND', 'Target browser tab not found');
     return;
+  }
+
+  // Prevent hijacking an existing tab unless it is blank/newtab or already permitted.
+  const currentUrl = target.url ?? '';
+  const isBlankOrNewTab =
+    currentUrl === '' || currentUrl === 'about:blank' || currentUrl.startsWith('chrome://newtab');
+  if (!isBlankOrNewTab) {
+    const currentAccess = await ensureSiteAccess(currentUrl);
+    if (!currentAccess.ok) {
+      sendError(ws, req, 'PERMISSION_DENIED', currentAccess.message);
+      return;
+    }
   }
 
   try {
@@ -334,7 +454,18 @@ async function handleGetPage(ws: WebSocket, req: BridgeRequestMessage): Promise<
     return;
   }
 
+  const access = await ensureSiteAccess(target.url);
+  if (!access.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', access.message);
+    return;
+  }
+
   const readyTab = await ensureTabLoaded(target);
+  const readyAccess = await ensureSiteAccess(readyTab.url ?? target.url);
+  if (!readyAccess.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', readyAccess.message);
+    return;
+  }
   const tabId = readyTab.id ?? target.id;
   const reply = await sendMessageToTab(tabId, {
     type: 'webbridge_get_page',
@@ -381,15 +512,97 @@ async function handleClick(ws: WebSocket, req: BridgeRequestMessage): Promise<vo
     return;
   }
 
+  const access = await ensureSiteAccess(target.url);
+  if (!access.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', access.message);
+    return;
+  }
+
   const readyTab = await ensureTabLoaded(target);
+  const tabUrl = readyTab.url ?? target.url ?? '';
+  const readyAccess = await ensureSiteAccess(tabUrl);
+  if (!readyAccess.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', readyAccess.message);
+    return;
+  }
   const tabId = readyTab.id ?? target.id;
-  const reply = await sendMessageToTab(tabId, {
+
+  let reply = await sendMessageToTab(tabId, {
     type: 'webbridge_click',
     selector: parsed.data.selector,
     elementId: parsed.data.elementId,
     text: parsed.data.text,
-    confirmed: parsed.data.confirmed,
   });
+
+  if (!reply.ok && reply.code === 'CONFIRMATION_REQUIRED' && reply.inspection) {
+    const inspection = reply.inspection as {
+      tag: string;
+      selector: string;
+      elementId?: string;
+      text?: string;
+      type?: string;
+      formAction?: string;
+      targetDescription: string;
+      consequences: string[];
+    };
+
+    const elementFingerprint = buildElementFingerprint({
+      tag: inspection.tag,
+      selector: inspection.selector,
+      text: inspection.text,
+      type: inspection.type,
+      formAction: inspection.formAction,
+    });
+
+    const consumed = approvalManager.consumeApproved({
+      action: 'browser_click',
+      tabId,
+      origin: readyAccess.origin,
+      elementFingerprint,
+    });
+
+    if (consumed.ok) {
+      broadcastApprovalsChanged();
+      reply = await sendMessageToTab(tabId, {
+        type: 'webbridge_click',
+        selector: inspection.selector,
+        elementId: inspection.elementId,
+        authorizedByHuman: true,
+      });
+    } else {
+      if (consumed.reason === 'rejected') {
+        broadcastApprovalsChanged();
+        sendError(
+          ws,
+          req,
+          'CONFIRMATION_REQUIRED',
+          'Sensitive action was rejected by the user in the WebBridge extension UI.',
+        );
+        return;
+      }
+
+      const pending = approvalManager.requestApproval({
+        action: 'browser_click',
+        tabId,
+        origin: readyAccess.origin,
+        url: tabUrl,
+        elementFingerprint,
+        targetDescription: inspection.targetDescription,
+        elementTag: inspection.tag,
+        elementSelector: inspection.selector,
+        ...(inspection.text ? { elementText: inspection.text } : {}),
+        consequences: inspection.consequences,
+      });
+      broadcastApprovalsChanged();
+
+      const msg =
+        consumed.reason === 'expired'
+          ? `Previous approval expired. A new approval request (${pending.id}) is waiting in the WebBridge extension UI.`
+          : `Human approval required in the WebBridge extension UI before clicking ${inspection.targetDescription}. Ask the user to approve request ${pending.id} in the WebBridge sidepanel or popup, then retry.`;
+      sendError(ws, req, 'CONFIRMATION_REQUIRED', msg);
+      return;
+    }
+  }
 
   if (!reply.ok) {
     sendError(
@@ -426,7 +639,18 @@ async function handleType(ws: WebSocket, req: BridgeRequestMessage): Promise<voi
     return;
   }
 
+  const access = await ensureSiteAccess(target.url);
+  if (!access.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', access.message);
+    return;
+  }
+
   const readyTab = await ensureTabLoaded(target);
+  const readyAccess = await ensureSiteAccess(readyTab.url ?? target.url);
+  if (!readyAccess.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', readyAccess.message);
+    return;
+  }
   const tabId = readyTab.id ?? target.id;
   const reply = await sendMessageToTab(tabId, {
     type: 'webbridge_type',
@@ -469,7 +693,18 @@ async function handleScreenshot(ws: WebSocket, req: BridgeRequestMessage): Promi
     return;
   }
 
+  const access = await ensureSiteAccess(target.url);
+  if (!access.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', access.message);
+    return;
+  }
+
   const readyTab = await ensureTabLoaded(target);
+  const readyAccess = await ensureSiteAccess(readyTab.url ?? target.url);
+  if (!readyAccess.ok) {
+    sendError(ws, req, 'PERMISSION_DENIED', readyAccess.message);
+    return;
+  }
   const tabId = readyTab.id ?? target.id;
   if (!readyTab.active) {
     await chrome.tabs.update(tabId, { active: true });
@@ -524,6 +759,10 @@ async function handleBridgeRequest(ws: WebSocket, req: BridgeRequestMessage): Pr
         return;
     }
   } catch (err) {
+    if (err instanceof WebBridgeError) {
+      sendError(ws, req, err.code, err.message);
+      return;
+    }
     sendError(
       ws,
       req,
@@ -569,7 +808,101 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendReply) => {
+chrome.tabs?.onRemoved?.addListener((tabId) => {
+  approvalManager.invalidateTab(tabId);
+  broadcastApprovalsChanged();
+});
+
+chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+  if (changeInfo.url) {
+    approvalManager.invalidateTab(tabId);
+    broadcastApprovalsChanged();
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
+  // Security boundary: only accept privileged extension UI messages from extension-origin pages,
+  // never from content scripts running in http/https webpages.
+  const extensionOriginPrefix = chrome.runtime.getURL('');
+  const isTrustedExtensionUi =
+    sender.id === chrome.runtime.id &&
+    typeof sender.url === 'string' &&
+    sender.url.startsWith(extensionOriginPrefix);
+  if (!isTrustedExtensionUi) {
+    return false;
+  }
+
+  if (message?.type === 'get_pending_approvals') {
+    sendReply({ ok: true, approvals: approvalManager.listVisible() });
+    return true;
+  }
+
+  if (message?.type === 'decide_pending_approval') {
+    const id = typeof message.id === 'string' ? message.id : '';
+    const decision = message.decision === 'approved' || message.decision === 'rejected' ? message.decision : null;
+    if (!id || !decision) {
+      sendReply({ ok: false, error: 'Invalid approval decision' });
+      return true;
+    }
+    const updated = approvalManager.decide(id, decision);
+    broadcastApprovalsChanged();
+    sendReply({ ok: updated !== null, approval: updated });
+    return true;
+  }
+
+  if (message?.type === 'get_site_permissions') {
+    void loadSitePermissions().then(() => {
+      sendReply({ ok: true, config: sitePermissions.getConfig() });
+    });
+    return true;
+  }
+
+  if (message?.type === 'set_site_permission') {
+    const pattern = typeof message.pattern === 'string' ? message.pattern : '';
+    const decision = message.decision === 'allow' || message.decision === 'block' ? message.decision : null;
+    if (!pattern || !decision) {
+      sendReply({ ok: false, error: 'Invalid site permission rule' });
+      return true;
+    }
+    void loadSitePermissions()
+      .then(async () => {
+        const next = sitePermissions.setRule(pattern, decision);
+        await saveSitePermissions(next);
+        sendReply({ ok: true, config: next });
+      })
+      .catch((err) => {
+        sendReply({ ok: false, error: err instanceof Error ? err.message : 'Invalid site pattern' });
+      });
+    return true;
+  }
+
+  if (message?.type === 'remove_site_permission') {
+    const pattern = typeof message.pattern === 'string' ? message.pattern : '';
+    void loadSitePermissions().then(async () => {
+      const next = sitePermissions.removeRule(pattern);
+      await saveSitePermissions(next);
+      sendReply({ ok: true, config: next });
+    });
+    return true;
+  }
+
+  if (message?.type === 'set_site_default_policy') {
+    const policy =
+      message.defaultPolicy === 'prompt_or_block' || message.defaultPolicy === 'allow_explicit_only'
+        ? message.defaultPolicy
+        : null;
+    if (!policy) {
+      sendReply({ ok: false, error: 'Invalid default policy' });
+      return true;
+    }
+    void loadSitePermissions().then(async () => {
+      const next = sitePermissions.setDefaultPolicy(policy);
+      await saveSitePermissions(next);
+      sendReply({ ok: true, config: next });
+    });
+    return true;
+  }
+
   if (message?.type === 'get_bridge_status') {
     void connectionManager.refreshStatus().then((status) => sendReply(status));
     return true;

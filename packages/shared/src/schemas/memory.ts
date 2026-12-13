@@ -17,9 +17,17 @@ export const MemorySourceSchema = z.enum([
 
 export const ApprovalStatusSchema = z.enum(['pending', 'approved', 'rejected']);
 
+export const MemoryProvenanceSchema = z.enum([
+  'explicit_statement',
+  'inferred_from_edit',
+  'user_profile',
+]);
+
 export const UserProfileSchema = z.object({
   id: z.string(),
+  ownerId: z.string(),
   displayName: z.string().optional(),
+  professionalBackground: z.string().optional(),
   writingStyle: z.string().optional(),
   tone: z.string().optional(),
   formattingPreferences: z.string().optional(),
@@ -29,10 +37,12 @@ export const UserProfileSchema = z.object({
 
 export const MemoryEntrySchema = z.object({
   id: z.string(),
+  ownerId: z.string(),
   category: MemoryCategorySchema,
   content: z.string(),
   confidence: z.number().min(0).max(1),
   source: MemorySourceSchema,
+  provenance: MemoryProvenanceSchema,
   approvalStatus: ApprovalStatusSchema,
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -40,6 +50,7 @@ export const MemoryEntrySchema = z.object({
 
 export const StyleExampleSchema = z.object({
   id: z.string(),
+  ownerId: z.string(),
   taskCategory: z.string(),
   originalContent: z.string(),
   revisedContent: z.string(),
@@ -52,11 +63,23 @@ export const GetUserProfileOutputSchema = z.object({
   profile: UserProfileSchema.nullable(),
 });
 
+export const UpsertUserProfileInputSchema = z.object({
+  displayName: z.string().max(200).nullable().optional().describe('Optional user display name; pass null to clear'),
+  professionalBackground: z.string().max(2000).nullable().optional().describe('Optional user-supplied professional background; pass null to clear'),
+  writingStyle: z.string().max(500).nullable().optional().describe('Optional writing style preference; pass null to clear'),
+  tone: z.string().max(500).nullable().optional().describe('Optional tone preference; pass null to clear'),
+  formattingPreferences: z.string().max(500).nullable().optional().describe('Optional formatting preferences; pass null to clear'),
+  generalPreferences: z.record(z.unknown()).nullable().optional(),
+});
+
+export const DeleteUserProfileInputSchema = z.object({});
+
 export const GetRelevantContextInputSchema = z.object({
   taskCategory: z.string().optional().describe('Optional task category (e.g. cover_letter, email) for task-specific retrieval'),
   categories: z.array(MemoryCategorySchema).optional().describe('Filter by memory categories'),
   query: z.string().optional().describe('Optional keyword filter for structured retrieval'),
   approvedOnly: z.boolean().optional().default(true).describe('Only return user-approved memories'),
+  includeIdentity: z.boolean().optional().default(false).describe('Include professional_background entries when explicitly needed'),
   limit: z.number().int().positive().max(50).optional().default(20),
 });
 
@@ -75,8 +98,8 @@ export const GetStyleExamplesOutputSchema = z.object({
 
 export const SaveUserFeedbackInputSchema = z.object({
   taskCategory: z.string().min(1).describe('Category of task (e.g. cover_letter, summary)'),
-  originalContent: z.string().min(1).describe('Original AI-generated output'),
-  revisedContent: z.string().min(1).describe('User-revised output'),
+  originalContent: z.string().optional().describe('Original AI-generated output (required to create a style example; omit if no prior draft exists)'),
+  revisedContent: z.string().min(1).describe('User-revised output or directly stated preference'),
   extractedPreference: z
     .object({
       category: MemoryCategorySchema,
@@ -87,8 +110,14 @@ export const SaveUserFeedbackInputSchema = z.object({
 });
 
 export const SaveUserFeedbackOutputSchema = z.object({
-  example: StyleExampleSchema,
+  example: StyleExampleSchema.optional(),
   pendingMemory: MemoryEntrySchema.optional(),
+});
+
+export const SavePreferenceInputSchema = z.object({
+  category: MemoryCategorySchema,
+  content: z.string().min(1).max(2000),
+  requireApproval: z.boolean().optional().default(false),
 });
 
 export const UpdateMemoryInputSchema = z.object({
@@ -100,4 +129,12 @@ export const UpdateMemoryInputSchema = z.object({
 
 export const UpdateMemoryOutputSchema = z.object({
   memory: MemoryEntrySchema,
+});
+
+export const DeleteMemoryInputSchema = z.object({
+  id: z.string().min(1).describe('ID of the memory entry to delete'),
+});
+
+export const DeleteStyleExampleInputSchema = z.object({
+  id: z.string().min(1).describe('ID of the style example to delete'),
 });

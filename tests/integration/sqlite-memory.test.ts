@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  DEFAULT_LOCAL_OWNER_ID,
   initializeDatabase,
+  openDatabase,
   SqliteMemoryRepository,
   type DatabaseHandle,
 } from '@webbridge/memory-core';
@@ -47,7 +50,8 @@ describe('SQLite MemoryRepository integration', () => {
       generalPreferences: { oxfordComma: true },
     });
 
-    expect(created.id).toBe('default');
+    expect(created.id).toBe(DEFAULT_LOCAL_OWNER_ID);
+    expect(created.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
     expect(created.writingStyle).toBe('Direct and concise');
 
     const loaded = await repo.getUserProfile();
@@ -69,7 +73,7 @@ describe('SQLite MemoryRepository integration', () => {
       },
     });
 
-    expect(result.example.taskCategory).toBe('cover_letter');
+    expect(result.example?.taskCategory).toBe('cover_letter');
     expect(result.pendingMemory?.approvalStatus).toBe('pending');
 
     const examples = await repo.getStyleExamples({ taskCategory: 'cover_letter' });
@@ -126,5 +130,181 @@ describe('SQLite MemoryRepository integration', () => {
       WebBridgeError,
     );
     await expect(repo.deleteMemory('missing')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('isolates profiles, memories, pending items, examples, and events between two identities', async () => {
+    const { repo } = createTempRepo();
+
+    // Fresh users start with empty profiles
+    expect(await repo.getUserProfile('user-a')).toBeNull();
+    expect(await repo.getUserProfile('user-b')).toBeNull();
+
+    await repo.upsertUserProfile({
+      ownerId: 'user-a',
+      displayName: 'Alice',
+      professionalBackground: 'Staff Security Engineer',
+      writingStyle: 'Concise',
+    });
+    await repo.upsertUserProfile({
+      ownerId: 'user-b',
+      displayName: 'Bob',
+      professionalBackground: 'Product Designer',
+      writingStyle: 'Narrative',
+    });
+
+    const profileA = await repo.getUserProfile('user-a');
+    const profileB = await repo.getUserProfile('user-b');
+    expect(profileA?.displayName).toBe('Alice');
+    expect(profileB?.displayName).toBe('Bob');
+
+    const memA = await repo.savePreference({
+      ownerId: 'user-a',
+      category: 'writing_preference',
+      content: 'Use short active sentences.',
+    });
+    const pendingB = await repo.createMemory({
+      ownerId: 'user-b',
+      category: 'writing_preference',
+      content: 'Use storytelling openings.',
+      approvalStatus: 'pending',
+    });
+    const fbB = await repo.saveUserFeedback({
+      ownerId: 'user-b',
+      taskCategory: 'email',
+      originalContent: 'I am thrilled to reach out about this amazing opportunity.',
+      revisedContent: 'Here is a quick summary of our Q3 launch.',
+    });
+
+    // Cross-user retrieval is blocked
+    const ctxA = await repo.getRelevantContext({ ownerId: 'user-a', approvedOnly: false });
+    expect(ctxA.map((m) => m.id)).toEqual([memA.id]);
+    expect(await repo.getMemoryById(pendingB.id, 'user-a')).toBeNull();
+    expect(await repo.getStyleExamples({ ownerId: 'user-a' })).toHaveLength(0);
+    expect(await repo.getStyleExamples({ ownerId: 'user-b' })).toHaveLength(1);
+
+    // Cross-user modification and deletion are blocked
+    await expect(
+      repo.updateMemory({ ownerId: 'user-a', id: pendingB.id, approvalStatus: 'approved' }),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(repo.deleteMemory(pendingB.id, 'user-a')).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+    if (fbB.example) {
+      await expect(repo.deleteStyleExample(fbB.example.id, 'user-a')).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+    }
+
+    // Memory events are isolated
+    const eventsA = await repo.listMemoryEvents({ ownerId: 'user-a' });
+    const eventsB = await repo.listMemoryEvents({ ownerId: 'user-b' });
+    expect(eventsA.every((e) => e.ownerId === 'user-a')).toBe(true);
+    expect(eventsB.every((e) => e.ownerId === 'user-b')).toBe(true);
+  });
+
+  it('does not fabricate style examples for direct preferences and handles duplicates, rejections, and contradictions', async () => {
+    const { repo } = createTempRepo();
+
+    // Direct preference via saveUserFeedback without originalContent must NOT create a StyleExample
+    const direct = await repo.saveUserFeedback({
+      taskCategory: 'email',
+      revisedContent: 'Always use bullet points for action items.',
+    });
+    expect(direct.example).toBeUndefined();
+    expect(direct.pendingMemory?.source).toBe('user_explicit');
+    expect(direct.pendingMemory?.provenance).toBe('explicit_statement');
+    expect(await repo.getStyleExamples({})).toHaveLength(0);
+
+    // Explicit preference via savePreference
+    const concise = await repo.savePreference({
+      category: 'writing_preference',
+      content: 'Prefer concise writing.',
+    });
+    expect(concise.approvalStatus).toBe('approved');
+    expect(concise.source).toBe('user_explicit');
+
+    // Duplicate preference does not create a second row
+    const duplicate = await repo.savePreference({
+      category: 'writing_preference',
+      content: '  prefer   concise writing. ',
+    });
+    expect(duplicate.id).toBe(concise.id);
+
+    // Contradictory preference supersedes the prior conflicting active memory
+    const detailed = await repo.savePreference({
+      category: 'writing_preference',
+      content: 'Prefer detailed writing.',
+    });
+    expect(detailed.id).not.toBe(concise.id);
+    const oldConcise = await repo.getMemoryById(concise.id);
+    expect(oldConcise?.approvalStatus).toBe('rejected');
+
+    // Rejected memories are never returned in active retrieval
+    const active = await repo.getRelevantContext({});
+    expect(active.map((m) => m.id)).toEqual([detailed.id]);
+
+    // Profile field clearing and deletion
+    await repo.upsertUserProfile({
+      displayName: 'Test Person',
+      professionalBackground: 'Researcher',
+    });
+    const cleared = await repo.upsertUserProfile({ professionalBackground: null });
+    expect(cleared.displayName).toBe('Test Person');
+    expect(cleared.professionalBackground).toBeUndefined();
+
+    await repo.deleteUserProfile();
+    expect(await repo.getUserProfile()).toBeNull();
+  });
+
+  it('migrates pre-existing single-user data safely into isolated local-owner', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-migrate-test-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'legacy.sqlite');
+
+    // Simulate a legacy v0.1 database using only migration 0000
+    const legacy = openDatabase(dbPath);
+    try {
+      const sql0 = fs.readFileSync(
+        path.resolve('packages/memory-core/drizzle/0000_early_havok.sql'),
+        'utf8',
+      );
+      const journal = JSON.parse(
+        fs.readFileSync(path.resolve('packages/memory-core/drizzle/meta/_journal.json'), 'utf8'),
+      ) as { entries: Array<{ idx: number; when: number }> };
+      const hash0 = createHash('sha256').update(sql0).digest('hex');
+      const when0 = journal.entries[0]!.when;
+
+      for (const stmt of sql0.split('--> statement-breakpoint')) {
+        if (stmt.trim()) legacy.sqlite.exec(stmt);
+      }
+      legacy.sqlite.exec(`
+        CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          hash text NOT NULL,
+          created_at numeric
+        );
+        INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES ('${hash0}', ${when0});
+        INSERT INTO "user_profile" (id, display_name, writing_style, updated_at)
+        VALUES ('default', 'Legacy User', 'Direct', '2026-01-01T00:00:00.000Z');
+        INSERT INTO "memories" (id, category, content, confidence, source, approval_status, created_at, updated_at)
+        VALUES ('m1', 'writing_preference', 'Keep paragraphs short.', 0.9, 'user_explicit', 'approved', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    // Run full initializeDatabase (applies 0001)
+    const handle = initializeDatabase(dbPath);
+    handles.push(handle);
+    const repo = new SqliteMemoryRepository(handle.db);
+
+    const profile = await repo.getUserProfile();
+    expect(profile?.displayName).toBe('Legacy User');
+    expect(profile?.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
+
+    const memoriesList = await repo.getRelevantContext({});
+    expect(memoriesList).toHaveLength(1);
+    expect(memoriesList[0]?.content).toBe('Keep paragraphs short.');
+    expect(memoriesList[0]?.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
   });
 });

@@ -7,6 +7,7 @@ import {
   DEFAULT_BRIDGE_STATUS,
   getConnectionGuidance,
 } from '../shared/bridgeStatus';
+import { SecurityControls } from '../shared/SecurityControls';
 
 export function App() {
   const [status, setStatus] = useState<BridgeStatus>(DEFAULT_BRIDGE_STATUS);
@@ -178,6 +179,9 @@ export function App() {
           {copiedNotice ? 'Copied!' : 'Copy MCP Config'}
         </button>
       </details>
+      <div style={{ marginTop: 12 }}>
+        <SecurityControls />
+      </div>
     </main>
   );
 }

@@ -1,4 +1,12 @@
 import type { ErrorCode, SemanticElement } from '@webbridge/shared';
+import {
+  classifySensitiveClickTarget,
+  classifySensitiveField,
+  parseBooleanControlValue,
+  setNativeInputValue,
+} from './elementSecurity';
+
+const LISTENER_GUARD_KEY = '__webbridgeContentScriptRegistered';
 
 let nextElementCounter = 1;
 
@@ -37,6 +45,7 @@ function extractSemanticElements(): SemanticElement[] {
   const elements: SemanticElement[] = [];
   for (const el of candidates) {
     if (elements.length >= 100) break;
+    if (el instanceof HTMLInputElement && el.type.toLowerCase() === 'hidden') continue;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) continue;
 
@@ -116,20 +125,28 @@ function resolveElement(params: {
   };
 }
 
-function isSensitiveSubmission(el: Element): boolean {
-  const isSubmitControl =
-    (el instanceof HTMLButtonElement && el.type === 'submit') ||
-    (el instanceof HTMLInputElement && el.type === 'submit');
-  const text = `${el.textContent ?? ''} ${el.getAttribute('aria-label') ?? ''}`.toLowerCase();
-  const sensitiveWords = /\b(submit|pay|purchase|checkout|delete|remove|confirm purchase|place order)\b/;
-  return isSubmitControl || sensitiveWords.test(text);
+function isControlDisabled(el: HTMLElement): boolean {
+  if (el.getAttribute('aria-disabled') === 'true') return true;
+  if (
+    el instanceof HTMLButtonElement ||
+    el instanceof HTMLInputElement ||
+    el instanceof HTMLSelectElement ||
+    el instanceof HTMLTextAreaElement
+  ) {
+    return el.disabled;
+  }
+  return false;
 }
 
-function contentError(code: ErrorCode, message: string) {
-  return { ok: false as const, code, message };
+function contentError(code: ErrorCode, message: string, extra?: Record<string, unknown>) {
+  return { ok: false as const, code, message, ...(extra ?? {}) };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+function handleContentMessage(
+  message: Record<string, unknown>,
+  _sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void,
+): boolean {
   if (message?.type === 'webbridge_ping_content') {
     sendResponse({ ok: true, url: window.location.href });
     return true;
@@ -158,9 +175,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.type === 'webbridge_click') {
     const { element, resolvedSelector, elementId } = resolveElement({
-      elementId: message.elementId,
-      selector: message.selector,
-      text: message.text,
+      elementId: typeof message.elementId === 'string' ? message.elementId : undefined,
+      selector: typeof message.selector === 'string' ? message.selector : undefined,
+      text: typeof message.text === 'string' ? message.text : undefined,
     });
 
     if (!element || !(element instanceof HTMLElement)) {
@@ -170,11 +187,39 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return true;
     }
 
-    if (isSensitiveSubmission(element) && !message.confirmed) {
+    if (isControlDisabled(element)) {
+      sendResponse(
+        contentError('VALIDATION_ERROR', `Target element "${resolvedSelector}" is disabled`),
+      );
+      return true;
+    }
+
+    const classification = classifySensitiveClickTarget(element);
+    const tag = element.tagName.toLowerCase();
+    const type =
+      element instanceof HTMLButtonElement || element instanceof HTMLInputElement
+        ? element.type
+        : undefined;
+    const formAction = element.closest('form')?.getAttribute('action') ?? undefined;
+    const elementText = element.textContent?.replace(/\s+/g, ' ').trim().slice(0, 120) || undefined;
+
+    if (classification.sensitive && message.authorizedByHuman !== true) {
       sendResponse(
         contentError(
           'CONFIRMATION_REQUIRED',
-          'Sensitive form submission or irreversible action requires confirmed: true',
+          'Sensitive action requires explicit human approval in the WebBridge extension UI.',
+          {
+            inspection: {
+              tag,
+              selector: resolvedSelector,
+              ...(elementId ? { elementId } : {}),
+              ...(elementText ? { text: elementText } : {}),
+              ...(type ? { type } : {}),
+              ...(formAction ? { formAction } : {}),
+              targetDescription: classification.targetDescription,
+              consequences: classification.consequences,
+            },
+          },
         ),
       );
       return true;
@@ -194,9 +239,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.type === 'webbridge_type') {
     const { element, resolvedSelector, elementId } = resolveElement({
-      elementId: message.elementId,
-      selector: message.selector,
-      label: message.label,
+      elementId: typeof message.elementId === 'string' ? message.elementId : undefined,
+      selector: typeof message.selector === 'string' ? message.selector : undefined,
+      label: typeof message.label === 'string' ? message.label : undefined,
     });
 
     if (!element || !(element instanceof HTMLElement)) {
@@ -206,9 +251,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return true;
     }
 
-    if (element instanceof HTMLInputElement && element.type.toLowerCase() === 'password') {
+    if (isControlDisabled(element)) {
       sendResponse(
-        contentError('SENSITIVE_FIELD_BLOCKED', 'Typing into password fields is blocked for security'),
+        contentError('VALIDATION_ERROR', `Target input "${resolvedSelector}" is disabled`),
+      );
+      return true;
+    }
+
+    if (
+      (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) &&
+      element.readOnly
+    ) {
+      sendResponse(
+        contentError('VALIDATION_ERROR', `Target input "${resolvedSelector}" is read-only`),
+      );
+      return true;
+    }
+
+    const fieldCheck = classifySensitiveField(element);
+    if (fieldCheck.blocked) {
+      sendResponse(
+        contentError(
+          'SENSITIVE_FIELD_BLOCKED',
+          fieldCheck.reason ?? 'Typing into sensitive fields is blocked for security',
+        ),
       );
       return true;
     }
@@ -217,15 +283,101 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const clearFirst = Boolean(message.clearFirst);
 
     element.focus();
+
+    if (element instanceof HTMLInputElement && element.type.toLowerCase() === 'checkbox') {
+      const desired = parseBooleanControlValue(text);
+      if (desired === null) {
+        sendResponse(
+          contentError(
+            'VALIDATION_ERROR',
+            `Checkbox "${resolvedSelector}" expects a boolean-like value (true/false, checked/unchecked, on/off)`,
+          ),
+        );
+        return true;
+      }
+      if (element.checked !== desired) {
+        element.click();
+      }
+      if (element.checked !== desired) {
+        sendResponse(
+          contentError(
+            'EXTENSION_ERROR',
+            `Failed to set checkbox "${resolvedSelector}" to ${String(desired)}`,
+          ),
+        );
+        return true;
+      }
+      sendResponse({
+        ok: true,
+        selector: resolvedSelector,
+        ...(elementId ? { elementId } : {}),
+        typed: true,
+        characterCount: text.length,
+      });
+      return true;
+    }
+
+    if (element instanceof HTMLInputElement && element.type.toLowerCase() === 'radio') {
+      const desired = parseBooleanControlValue(text);
+      if (desired === false) {
+        sendResponse(
+          contentError(
+            'VALIDATION_ERROR',
+            `Radio button "${resolvedSelector}" cannot be deselected directly; select another option instead`,
+          ),
+        );
+        return true;
+      }
+      if (!element.checked) {
+        element.click();
+      }
+      if (!element.checked) {
+        sendResponse(
+          contentError(
+            'EXTENSION_ERROR',
+            `Failed to select radio button "${resolvedSelector}"`,
+          ),
+        );
+        return true;
+      }
+      sendResponse({
+        ok: true,
+        selector: resolvedSelector,
+        ...(elementId ? { elementId } : {}),
+        typed: true,
+        characterCount: text.length,
+      });
+      return true;
+    }
+
     if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
       const nextValue = clearFirst ? text : `${element.value}${text}`;
-      element.value = nextValue;
+      setNativeInputValue(element, nextValue);
       element.dispatchEvent(new Event('input', { bubbles: true }));
       element.dispatchEvent(new Event('change', { bubbles: true }));
+
+      if (element.value !== nextValue) {
+        sendResponse(
+          contentError(
+            'EXTENSION_ERROR',
+            `Target input "${resolvedSelector}" did not retain the expected value`,
+          ),
+        );
+        return true;
+      }
     } else if (element.isContentEditable) {
       const nextValue = clearFirst ? text : `${element.textContent ?? ''}${text}`;
       element.textContent = nextValue;
       element.dispatchEvent(new Event('input', { bubbles: true }));
+      if (element.textContent !== nextValue) {
+        sendResponse(
+          contentError(
+            'EXTENSION_ERROR',
+            `Target editable element "${resolvedSelector}" did not retain the expected content`,
+          ),
+        );
+        return true;
+      }
     } else {
       sendResponse(
         contentError('VALIDATION_ERROR', `Target element "${resolvedSelector}" is not editable`),
@@ -244,4 +396,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   return false;
-});
+}
+
+const globalGuard = globalThis as Record<string, unknown>;
+if (!globalGuard[LISTENER_GUARD_KEY]) {
+  globalGuard[LISTENER_GUARD_KEY] = true;
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) =>
+    handleContentMessage(
+      (message ?? {}) as Record<string, unknown>,
+      sender,
+      sendResponse,
+    ),
+  );
+}

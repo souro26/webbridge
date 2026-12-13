@@ -2,7 +2,9 @@ import { integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 export const userProfile = sqliteTable('user_profile', {
   id: text('id').primaryKey(),
+  ownerId: text('owner_id').notNull().default('local-owner'),
   displayName: text('display_name'),
+  professionalBackground: text('professional_background'),
   writingStyle: text('writing_style'),
   tone: text('tone'),
   formattingPreferences: text('formatting_preferences'),
@@ -12,10 +14,12 @@ export const userProfile = sqliteTable('user_profile', {
 
 export const memories = sqliteTable('memories', {
   id: text('id').primaryKey(),
+  ownerId: text('owner_id').notNull().default('local-owner'),
   category: text('category').notNull(),
   content: text('content').notNull(),
   confidence: real('confidence').notNull().default(0.5),
   source: text('source').notNull(),
+  provenance: text('provenance').notNull().default('explicit_statement'),
   approvalStatus: text('approval_status').notNull().default('pending'),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
@@ -23,6 +27,7 @@ export const memories = sqliteTable('memories', {
 
 export const examples = sqliteTable('examples', {
   id: text('id').primaryKey(),
+  ownerId: text('owner_id').notNull().default('local-owner'),
   taskCategory: text('task_category').notNull(),
   originalContent: text('original_content').notNull(),
   revisedContent: text('revised_content').notNull(),
@@ -31,6 +36,7 @@ export const examples = sqliteTable('examples', {
 
 export const memoryEvents = sqliteTable('memory_events', {
   id: text('id').primaryKey(),
+  ownerId: text('owner_id').notNull().default('local-owner'),
   eventType: text('event_type').notNull(),
   memoryId: text('memory_id').references(() => memories.id, { onDelete: 'set null' }),
   metadataJson: text('metadata_json'),

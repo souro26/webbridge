@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
-import type net from 'node:net';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -179,5 +179,36 @@ describe.runIf(process.platform !== 'win32')('POSIX IPC directory and socket sec
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
+  });
+});
+
+describe.runIf(process.platform === 'win32')('Windows named-pipe IPC security and lifecycle', () => {
+  const noopLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+
+  it('starts on a named pipe, prevents duplicate owners, and handles client connections', async () => {
+    const pipePath = `\\\\.\\pipe\\webbridge-unit-${process.pid}-${Date.now()}`;
+    const srv1 = new LocalIpcServer({
+      ipcPath: pipePath,
+      createSessionServer: () => new McpServer({ name: 't', version: '0.1.0' }),
+      logger: noopLogger,
+    });
+    await srv1.start();
+
+    const srv2 = new LocalIpcServer({
+      ipcPath: pipePath,
+      createSessionServer: () => new McpServer({ name: 't', version: '0.1.0' }),
+      logger: noopLogger,
+    });
+    await expect(srv2.start()).rejects.toThrow();
+
+    const client = net.createConnection(pipePath);
+    await new Promise<void>((resolve, reject) => {
+      client.once('connect', resolve);
+      client.once('error', reject);
+    });
+    client.destroy();
+
+    await srv2.stop();
+    await srv1.stop();
   });
 });

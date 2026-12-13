@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, inArray, like } from 'drizzle-orm';
+import { and, desc, eq, inArray, like, ne } from 'drizzle-orm';
 import type {
   ApprovalStatus,
   MemoryCategory,
   MemoryEntry,
   MemoryEvent,
   MemoryEventType,
+  MemoryProvenance,
   MemorySource,
   StyleExample,
   UserProfile,
@@ -15,28 +16,43 @@ import type { WebBridgeDatabase } from './db/client.js';
 import { examples, memories, memoryEvents, userProfile } from './db/schema.js';
 import { DeterministicPreferenceExtractor, type PreferenceExtractor } from './extractor.js';
 
+export const DEFAULT_LOCAL_OWNER_ID = 'local-owner';
+
 export interface UpsertUserProfileParams {
   id?: string;
-  displayName?: string;
-  writingStyle?: string;
-  tone?: string;
-  formattingPreferences?: string;
-  generalPreferences?: Record<string, unknown>;
+  ownerId?: string;
+  displayName?: string | null;
+  professionalBackground?: string | null;
+  writingStyle?: string | null;
+  tone?: string | null;
+  formattingPreferences?: string | null;
+  generalPreferences?: Record<string, unknown> | null;
 }
 
 export interface CreateMemoryParams {
+  ownerId?: string;
   category: MemoryCategory;
   content: string;
   confidence?: number;
   source?: MemorySource;
+  provenance?: MemoryProvenance;
   approvalStatus?: ApprovalStatus;
 }
 
+export interface SavePreferenceParams {
+  ownerId?: string;
+  category: MemoryCategory;
+  content: string;
+  requireApproval?: boolean;
+}
+
 export interface GetRelevantContextParams {
+  ownerId?: string;
   taskCategory?: string;
   categories?: MemoryCategory[];
   query?: string;
   approvedOnly?: boolean;
+  includeIdentity?: boolean;
   limit?: number;
 }
 
@@ -48,8 +64,9 @@ export interface MemoryOverview {
 }
 
 export interface SaveUserFeedbackParams {
+  ownerId?: string;
   taskCategory: string;
-  originalContent: string;
+  originalContent?: string;
   revisedContent: string;
   extractedPreference?: {
     category: MemoryCategory;
@@ -58,6 +75,7 @@ export interface SaveUserFeedbackParams {
 }
 
 export interface UpdateMemoryParams {
+  ownerId?: string;
   id: string;
   content?: string;
   category?: MemoryCategory;
@@ -65,29 +83,54 @@ export interface UpdateMemoryParams {
 }
 
 export interface MemoryRepository {
-  getUserProfile(): Promise<UserProfile | null>;
+  getUserProfile(ownerId?: string): Promise<UserProfile | null>;
   upsertUserProfile(params: UpsertUserProfileParams): Promise<UserProfile>;
+  deleteUserProfile(ownerId?: string): Promise<void>;
   createMemory(params: CreateMemoryParams): Promise<MemoryEntry>;
-  getMemoryById(id: string): Promise<MemoryEntry | null>;
+  savePreference(params: SavePreferenceParams): Promise<MemoryEntry>;
+  getMemoryById(id: string, ownerId?: string): Promise<MemoryEntry | null>;
   getRelevantContext(params: GetRelevantContextParams): Promise<MemoryEntry[]>;
-  getStyleExamples(params: { taskCategory?: string; limit?: number }): Promise<StyleExample[]>;
+  getStyleExamples(params: { ownerId?: string; taskCategory?: string; limit?: number }): Promise<StyleExample[]>;
   saveUserFeedback(params: SaveUserFeedbackParams): Promise<{
-    example: StyleExample;
+    example?: StyleExample;
     pendingMemory?: MemoryEntry;
   }>;
   updateMemory(params: UpdateMemoryParams): Promise<MemoryEntry>;
-  deleteMemory(id: string): Promise<void>;
-  listMemoryEvents(params?: { memoryId?: string; limit?: number }): Promise<MemoryEvent[]>;
-  getMemoryOverview(): Promise<MemoryOverview>;
+  deleteMemory(id: string, ownerId?: string): Promise<void>;
+  deleteStyleExample(id: string, ownerId?: string): Promise<void>;
+  listMemoryEvents(params?: { ownerId?: string; memoryId?: string; limit?: number }): Promise<MemoryEvent[]>;
+  getMemoryOverview(ownerId?: string): Promise<MemoryOverview>;
+}
+
+function normalizePreferenceText(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+const CONTRADICTION_PAIRS: Array<[RegExp, RegExp]> = [
+  [/\b(concise|shorter|brief|short)\b/i, /\b(detailed|verbose|longer|comprehensive|elaborate)\b/i],
+  [/\b(use|prefer)\s+bullet\s+points\b/i, /\b(avoid|no|never use)\s+bullet\s+points\b/i],
+  [/\bformal\b/i, /\b(casual|informal|conversational)\b/i],
+  [/\bavoid\b.*\b(filler|intensifiers|jargon)\b/i, /\buse\b.*\b(filler|intensifiers|jargon)\b/i],
+];
+
+function isContradictory(a: string, b: string): boolean {
+  for (const [left, right] of CONTRADICTION_PAIRS) {
+    if ((left.test(a) && right.test(b)) || (right.test(a) && left.test(b))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function mapMemoryRow(row: typeof memories.$inferSelect): MemoryEntry {
   return {
     id: row.id,
+    ownerId: row.ownerId,
     category: row.category as MemoryCategory,
     content: row.content,
     confidence: row.confidence,
     source: row.source as MemorySource,
+    provenance: row.provenance as MemoryProvenance,
     approvalStatus: row.approvalStatus as ApprovalStatus,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -96,22 +139,41 @@ function mapMemoryRow(row: typeof memories.$inferSelect): MemoryEntry {
 
 export class SqliteMemoryRepository implements MemoryRepository {
   private readonly extractor: PreferenceExtractor;
+  private readonly defaultOwnerId: string;
 
   constructor(
     private readonly db: WebBridgeDatabase,
     extractor?: PreferenceExtractor,
+    options?: { defaultOwnerId?: string },
   ) {
     this.extractor = extractor ?? new DeterministicPreferenceExtractor();
+    const owner = options?.defaultOwnerId?.trim() || DEFAULT_LOCAL_OWNER_ID;
+    this.defaultOwnerId = owner;
   }
 
-  async getUserProfile(): Promise<UserProfile | null> {
-    const rows = this.db.select().from(userProfile).limit(1).all();
-    const row = rows[0];
+  private resolveOwnerId(ownerId?: string): string {
+    const resolved = (ownerId ?? this.defaultOwnerId).trim();
+    if (!resolved) {
+      throw new WebBridgeError('VALIDATION_ERROR', 'Owner identity is required for memory operations');
+    }
+    return resolved;
+  }
+
+  async getUserProfile(ownerId?: string): Promise<UserProfile | null> {
+    const owner = this.resolveOwnerId(ownerId);
+    const row = this.db
+      .select()
+      .from(userProfile)
+      .where(eq(userProfile.ownerId, owner))
+      .limit(1)
+      .all()[0];
     if (!row) return null;
 
     return {
       id: row.id,
+      ownerId: row.ownerId,
       displayName: row.displayName ?? undefined,
+      professionalBackground: row.professionalBackground ?? undefined,
       writingStyle: row.writingStyle ?? undefined,
       tone: row.tone ?? undefined,
       formattingPreferences: row.formattingPreferences ?? undefined,
@@ -123,33 +185,47 @@ export class SqliteMemoryRepository implements MemoryRepository {
   }
 
   async upsertUserProfile(params: UpsertUserProfileParams): Promise<UserProfile> {
-    const id = params.id ?? 'default';
+    const owner = this.resolveOwnerId(params.ownerId);
     const now = new Date().toISOString();
     const existing = this.db
       .select()
       .from(userProfile)
-      .where(eq(userProfile.id, id))
+      .where(eq(userProfile.ownerId, owner))
       .limit(1)
       .all()[0];
 
+    const id = existing?.id ?? params.id?.trim() ?? owner;
+
+    const resolveField = (incoming: string | null | undefined, prev: string | null | undefined): string | undefined => {
+      if (incoming === null) return undefined;
+      if (incoming !== undefined) return incoming;
+      return prev ?? undefined;
+    };
+
+    const existingGeneral = existing?.generalPreferencesJson
+      ? (JSON.parse(existing.generalPreferencesJson) as Record<string, unknown>)
+      : undefined;
+
     const merged: UserProfile = {
       id,
-      displayName: params.displayName ?? existing?.displayName ?? undefined,
-      writingStyle: params.writingStyle ?? existing?.writingStyle ?? undefined,
-      tone: params.tone ?? existing?.tone ?? undefined,
-      formattingPreferences:
-        params.formattingPreferences ?? existing?.formattingPreferences ?? undefined,
+      ownerId: owner,
+      displayName: resolveField(params.displayName, existing?.displayName),
+      professionalBackground: resolveField(params.professionalBackground, existing?.professionalBackground),
+      writingStyle: resolveField(params.writingStyle, existing?.writingStyle),
+      tone: resolveField(params.tone, existing?.tone),
+      formattingPreferences: resolveField(params.formattingPreferences, existing?.formattingPreferences),
       generalPreferences:
-        params.generalPreferences ??
-        (existing?.generalPreferencesJson
-          ? (JSON.parse(existing.generalPreferencesJson) as Record<string, unknown>)
-          : undefined),
+        params.generalPreferences === null
+          ? undefined
+          : (params.generalPreferences ?? existingGeneral),
       updatedAt: now,
     };
 
     const values = {
       id: merged.id,
+      ownerId: merged.ownerId,
       displayName: merged.displayName ?? null,
+      professionalBackground: merged.professionalBackground ?? null,
       writingStyle: merged.writingStyle ?? null,
       tone: merged.tone ?? null,
       formattingPreferences: merged.formattingPreferences ?? null,
@@ -160,7 +236,11 @@ export class SqliteMemoryRepository implements MemoryRepository {
     };
 
     if (existing) {
-      this.db.update(userProfile).set(values).where(eq(userProfile.id, id)).run();
+      this.db
+        .update(userProfile)
+        .set(values)
+        .where(and(eq(userProfile.id, existing.id), eq(userProfile.ownerId, owner)))
+        .run();
     } else {
       this.db.insert(userProfile).values(values).run();
     }
@@ -168,63 +248,168 @@ export class SqliteMemoryRepository implements MemoryRepository {
     return merged;
   }
 
-  async createMemory(params: CreateMemoryParams): Promise<MemoryEntry> {
-    const now = new Date().toISOString();
-    const entry: MemoryEntry = {
-      id: randomUUID(),
-      category: params.category,
-      content: params.content,
-      confidence: params.confidence ?? 0.8,
-      source: params.source ?? 'user_explicit',
-      approvalStatus: params.approvalStatus ?? 'pending',
-      createdAt: now,
-      updatedAt: now,
-    };
+  async deleteUserProfile(ownerId?: string): Promise<void> {
+    const owner = this.resolveOwnerId(ownerId);
+    this.db.delete(userProfile).where(eq(userProfile.ownerId, owner)).run();
+  }
 
-    this.db.transaction((tx) => {
+  private insertMemoryWithDedupeAndContradictions(params: {
+    owner: string;
+    category: MemoryCategory;
+    content: string;
+    confidence: number;
+    source: MemorySource;
+    provenance: MemoryProvenance;
+    approvalStatus: ApprovalStatus;
+    eventMetadata?: Record<string, unknown>;
+  }): MemoryEntry {
+    const now = new Date().toISOString();
+    const normalizedNew = normalizePreferenceText(params.content);
+
+    return this.db.transaction((tx) => {
+      const existingActive = tx
+        .select()
+        .from(memories)
+        .where(
+          and(
+            eq(memories.ownerId, params.owner),
+            eq(memories.category, params.category),
+            inArray(memories.approvalStatus, ['pending', 'approved']),
+          ),
+        )
+        .all();
+
+      for (const row of existingActive) {
+        if (normalizePreferenceText(row.content) === normalizedNew) {
+          return mapMemoryRow(row);
+        }
+      }
+
+      const entry: MemoryEntry = {
+        id: randomUUID(),
+        ownerId: params.owner,
+        category: params.category,
+        content: params.content.trim(),
+        confidence: params.confidence,
+        source: params.source,
+        provenance: params.provenance,
+        approvalStatus: params.approvalStatus,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      // Supersede contradictory active memories in the same owner + category when this new memory is active.
+      if (params.approvalStatus !== 'rejected') {
+        for (const row of existingActive) {
+          if (isContradictory(row.content, entry.content)) {
+            tx.update(memories)
+              .set({ approvalStatus: 'rejected', updatedAt: now })
+              .where(and(eq(memories.id, row.id), eq(memories.ownerId, params.owner)))
+              .run();
+            tx.insert(memoryEvents)
+              .values({
+                id: randomUUID(),
+                ownerId: params.owner,
+                eventType: 'rejected',
+                memoryId: row.id,
+                metadataJson: JSON.stringify({
+                  reason: 'superseded_contradiction',
+                  supersededBy: entry.id,
+                }),
+                createdAt: now,
+              })
+              .run();
+          }
+        }
+      }
+
       tx.insert(memories).values(entry).run();
       tx.insert(memoryEvents)
         .values({
           id: randomUUID(),
+          ownerId: params.owner,
           eventType: 'created',
           memoryId: entry.id,
-          metadataJson: JSON.stringify({ source: entry.source, category: entry.category }),
+          metadataJson: JSON.stringify({
+            source: entry.source,
+            provenance: entry.provenance,
+            category: entry.category,
+            ...(params.eventMetadata ?? {}),
+          }),
           createdAt: now,
         })
         .run();
-    });
 
-    return entry;
+      return entry;
+    });
   }
 
-  async getMemoryById(id: string): Promise<MemoryEntry | null> {
-    const row = this.db.select().from(memories).where(eq(memories.id, id)).limit(1).all()[0];
+  async createMemory(params: CreateMemoryParams): Promise<MemoryEntry> {
+    const owner = this.resolveOwnerId(params.ownerId);
+    const source = params.source ?? 'user_explicit';
+    const provenance =
+      params.provenance ?? (source === 'user_correction' ? 'inferred_from_edit' : 'explicit_statement');
+
+    return this.insertMemoryWithDedupeAndContradictions({
+      owner,
+      category: params.category,
+      content: params.content,
+      confidence: params.confidence ?? (source === 'user_explicit' ? 0.95 : 0.75),
+      source,
+      provenance,
+      approvalStatus: params.approvalStatus ?? (source === 'user_correction' ? 'pending' : 'pending'),
+    });
+  }
+
+  async savePreference(params: SavePreferenceParams): Promise<MemoryEntry> {
+    const owner = this.resolveOwnerId(params.ownerId);
+    return this.insertMemoryWithDedupeAndContradictions({
+      owner,
+      category: params.category,
+      content: params.content,
+      confidence: 0.95,
+      source: 'user_explicit',
+      provenance: 'explicit_statement',
+      approvalStatus: params.requireApproval ? 'pending' : 'approved',
+    });
+  }
+
+  async getMemoryById(id: string, ownerId?: string): Promise<MemoryEntry | null> {
+    const owner = this.resolveOwnerId(ownerId);
+    const row = this.db
+      .select()
+      .from(memories)
+      .where(and(eq(memories.id, id), eq(memories.ownerId, owner)))
+      .limit(1)
+      .all()[0];
     return row ? mapMemoryRow(row) : null;
   }
 
   async getRelevantContext(params: GetRelevantContextParams): Promise<MemoryEntry[]> {
-    const conditions = [];
+    const owner = this.resolveOwnerId(params.ownerId);
+    const conditions = [eq(memories.ownerId, owner)];
+
     if (params.approvedOnly !== false) {
       conditions.push(eq(memories.approvalStatus, 'approved'));
     }
 
-    const effectiveCategories =
-      params.categories && params.categories.length > 0
-        ? params.categories
-        : params.taskCategory
-          ? ([
-              'writing_preference',
-              'tone_formatting',
-              'technical_description',
-              'professional_background',
-              'repeated_correction',
-              'approved_example',
-            ] as MemoryCategory[])
-          : undefined;
-
-    if (effectiveCategories && effectiveCategories.length > 0) {
-      conditions.push(inArray(memories.category, effectiveCategories));
+    let effectiveCategories = params.categories;
+    if (!effectiveCategories || effectiveCategories.length === 0) {
+      const baseCategories: MemoryCategory[] = [
+        'writing_preference',
+        'tone_formatting',
+        'technical_description',
+        'repeated_correction',
+        'approved_example',
+      ];
+      if (params.includeIdentity) {
+        baseCategories.push('professional_background');
+      }
+      effectiveCategories = baseCategories;
     }
+
+    conditions.push(inArray(memories.category, effectiveCategories));
+
     if (params.query && params.query.trim().length > 0) {
       conditions.push(like(memories.content, `%${params.query.trim()}%`));
     }
@@ -232,7 +417,7 @@ export class SqliteMemoryRepository implements MemoryRepository {
     const rows = this.db
       .select()
       .from(memories)
-      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .where(and(...conditions))
       .orderBy(desc(memories.updatedAt))
       .limit(params.limit ?? 20)
       .all();
@@ -240,17 +425,28 @@ export class SqliteMemoryRepository implements MemoryRepository {
     return rows.map(mapMemoryRow);
   }
 
-  async getStyleExamples(params: { taskCategory?: string; limit?: number }): Promise<StyleExample[]> {
+  async getStyleExamples(params: {
+    ownerId?: string;
+    taskCategory?: string;
+    limit?: number;
+  }): Promise<StyleExample[]> {
+    const owner = this.resolveOwnerId(params.ownerId);
+    const conditions = [eq(examples.ownerId, owner)];
+    if (params.taskCategory) {
+      conditions.push(eq(examples.taskCategory, params.taskCategory));
+    }
+
     const rows = this.db
       .select()
       .from(examples)
-      .where(params.taskCategory ? eq(examples.taskCategory, params.taskCategory) : undefined)
+      .where(and(...conditions))
       .orderBy(desc(examples.createdAt))
       .limit(params.limit ?? 5)
       .all();
 
     return rows.map((row) => ({
       id: row.id,
+      ownerId: row.ownerId,
       taskCategory: row.taskCategory,
       originalContent: row.originalContent,
       revisedContent: row.revisedContent,
@@ -259,17 +455,46 @@ export class SqliteMemoryRepository implements MemoryRepository {
   }
 
   async saveUserFeedback(params: SaveUserFeedbackParams): Promise<{
-    example: StyleExample;
+    example?: StyleExample;
     pendingMemory?: MemoryEntry;
   }> {
+    const owner = this.resolveOwnerId(params.ownerId);
     const now = new Date().toISOString();
+    const originalTrimmed = params.originalContent?.trim() ?? '';
+    const revisedTrimmed = params.revisedContent.trim();
+
+    const hasGenuineRevision =
+      originalTrimmed.length > 0 && revisedTrimmed.length > 0 && originalTrimmed !== revisedTrimmed;
+
+    // Never fabricate an original draft when only a direct preference was supplied.
+    if (!hasGenuineRevision) {
+      const explicitPref = params.extractedPreference ?? {
+        category: 'writing_preference' as MemoryCategory,
+        content: revisedTrimmed,
+      };
+      const entry = this.insertMemoryWithDedupeAndContradictions({
+        owner,
+        category: explicitPref.category,
+        content: explicitPref.content,
+        confidence: 0.9,
+        source: 'user_explicit',
+        provenance: 'explicit_statement',
+        approvalStatus: 'pending',
+        eventMetadata: { taskCategory: params.taskCategory },
+      });
+      return { pendingMemory: entry };
+    }
+
     const example: StyleExample = {
       id: randomUUID(),
+      ownerId: owner,
       taskCategory: params.taskCategory,
-      originalContent: params.originalContent,
-      revisedContent: params.revisedContent,
+      originalContent: originalTrimmed,
+      revisedContent: revisedTrimmed,
       createdAt: now,
     };
+
+    this.db.insert(examples).values(example).run();
 
     const inferred = params.extractedPreference
       ? {
@@ -279,49 +504,36 @@ export class SqliteMemoryRepository implements MemoryRepository {
         }
       : await this.extractor.extract({
           taskCategory: params.taskCategory,
-          originalContent: params.originalContent,
-          revisedContent: params.revisedContent,
+          originalContent: originalTrimmed,
+          revisedContent: revisedTrimmed,
         });
 
     let pendingMemory: MemoryEntry | undefined;
-
-    this.db.transaction((tx) => {
-      tx.insert(examples).values(example).run();
-
-      if (inferred) {
-        pendingMemory = {
-          id: randomUUID(),
-          category: inferred.category,
-          content: inferred.content,
-          confidence: inferred.confidence,
-          source: 'user_correction',
-          approvalStatus: 'pending',
-          createdAt: now,
-          updatedAt: now,
-        };
-
-        tx.insert(memories).values(pendingMemory).run();
-        tx.insert(memoryEvents)
-          .values({
-            id: randomUUID(),
-            eventType: 'created',
-            memoryId: pendingMemory.id,
-            metadataJson: JSON.stringify({
-              source: 'user_correction',
-              taskCategory: params.taskCategory,
-            }),
-            createdAt: now,
-          })
-          .run();
-      }
-    });
+    if (inferred) {
+      pendingMemory = this.insertMemoryWithDedupeAndContradictions({
+        owner,
+        category: inferred.category,
+        content: inferred.content,
+        confidence: inferred.confidence,
+        source: 'user_correction',
+        provenance: 'inferred_from_edit',
+        approvalStatus: 'pending',
+        eventMetadata: { taskCategory: params.taskCategory, exampleId: example.id },
+      });
+    }
 
     return { example, pendingMemory };
   }
 
   async updateMemory(params: UpdateMemoryParams): Promise<MemoryEntry> {
+    const owner = this.resolveOwnerId(params.ownerId);
     return this.db.transaction((tx) => {
-      const row = tx.select().from(memories).where(eq(memories.id, params.id)).limit(1).all()[0];
+      const row = tx
+        .select()
+        .from(memories)
+        .where(and(eq(memories.id, params.id), eq(memories.ownerId, owner)))
+        .limit(1)
+        .all()[0];
       if (!row) {
         throw new WebBridgeError('NOT_FOUND', `Memory entry ${params.id} not found`);
       }
@@ -329,10 +541,12 @@ export class SqliteMemoryRepository implements MemoryRepository {
       const now = new Date().toISOString();
       const updated: MemoryEntry = {
         id: row.id,
+        ownerId: row.ownerId,
         category: params.category ?? (row.category as MemoryCategory),
-        content: params.content ?? row.content,
+        content: params.content !== undefined ? params.content.trim() : row.content,
         confidence: row.confidence,
         source: row.source as MemorySource,
+        provenance: row.provenance as MemoryProvenance,
         approvalStatus: params.approvalStatus ?? (row.approvalStatus as ApprovalStatus),
         createdAt: row.createdAt,
         updatedAt: now,
@@ -345,8 +559,46 @@ export class SqliteMemoryRepository implements MemoryRepository {
           approvalStatus: updated.approvalStatus,
           updatedAt: updated.updatedAt,
         })
-        .where(eq(memories.id, params.id))
+        .where(and(eq(memories.id, params.id), eq(memories.ownerId, owner)))
         .run();
+
+      // If this memory is active and its content/category was edited, supersede any contradictory active memories.
+      if (updated.approvalStatus !== 'rejected') {
+        const siblings = tx
+          .select()
+          .from(memories)
+          .where(
+            and(
+              eq(memories.ownerId, owner),
+              eq(memories.category, updated.category),
+              ne(memories.id, updated.id),
+              inArray(memories.approvalStatus, ['pending', 'approved']),
+            ),
+          )
+          .all();
+
+        for (const sibling of siblings) {
+          if (isContradictory(sibling.content, updated.content)) {
+            tx.update(memories)
+              .set({ approvalStatus: 'rejected', updatedAt: now })
+              .where(and(eq(memories.id, sibling.id), eq(memories.ownerId, owner)))
+              .run();
+            tx.insert(memoryEvents)
+              .values({
+                id: randomUUID(),
+                ownerId: owner,
+                eventType: 'rejected',
+                memoryId: sibling.id,
+                metadataJson: JSON.stringify({
+                  reason: 'superseded_contradiction',
+                  supersededBy: updated.id,
+                }),
+                createdAt: now,
+              })
+              .run();
+          }
+        }
+      }
 
       const eventType: MemoryEventType =
         params.approvalStatus === 'approved'
@@ -358,6 +610,7 @@ export class SqliteMemoryRepository implements MemoryRepository {
       tx.insert(memoryEvents)
         .values({
           id: randomUUID(),
+          ownerId: owner,
           eventType,
           memoryId: updated.id,
           createdAt: now,
@@ -368,19 +621,25 @@ export class SqliteMemoryRepository implements MemoryRepository {
     });
   }
 
-  async deleteMemory(id: string): Promise<void> {
+  async deleteMemory(id: string, ownerId?: string): Promise<void> {
+    const owner = this.resolveOwnerId(ownerId);
     this.db.transaction((tx) => {
-      const existing = tx.select().from(memories).where(eq(memories.id, id)).limit(1).all()[0];
+      const existing = tx
+        .select()
+        .from(memories)
+        .where(and(eq(memories.id, id), eq(memories.ownerId, owner)))
+        .limit(1)
+        .all()[0];
       if (!existing) {
         throw new WebBridgeError('NOT_FOUND', `Memory entry ${id} not found`);
       }
 
       const now = new Date().toISOString();
-      // Deleting the memory triggers ON DELETE SET NULL on prior memory_events rows.
-      tx.delete(memories).where(eq(memories.id, id)).run();
+      tx.delete(memories).where(and(eq(memories.id, id), eq(memories.ownerId, owner))).run();
       tx.insert(memoryEvents)
         .values({
           id: randomUUID(),
+          ownerId: owner,
           eventType: 'deleted',
           memoryId: null,
           metadataJson: JSON.stringify({ deletedMemoryId: id }),
@@ -390,17 +649,42 @@ export class SqliteMemoryRepository implements MemoryRepository {
     });
   }
 
-  async listMemoryEvents(params?: { memoryId?: string; limit?: number }): Promise<MemoryEvent[]> {
+  async deleteStyleExample(id: string, ownerId?: string): Promise<void> {
+    const owner = this.resolveOwnerId(ownerId);
+    const existing = this.db
+      .select()
+      .from(examples)
+      .where(and(eq(examples.id, id), eq(examples.ownerId, owner)))
+      .limit(1)
+      .all()[0];
+    if (!existing) {
+      throw new WebBridgeError('NOT_FOUND', `Style example ${id} not found`);
+    }
+    this.db.delete(examples).where(and(eq(examples.id, id), eq(examples.ownerId, owner))).run();
+  }
+
+  async listMemoryEvents(params?: {
+    ownerId?: string;
+    memoryId?: string;
+    limit?: number;
+  }): Promise<MemoryEvent[]> {
+    const owner = this.resolveOwnerId(params?.ownerId);
+    const conditions = [eq(memoryEvents.ownerId, owner)];
+    if (params?.memoryId) {
+      conditions.push(eq(memoryEvents.memoryId, params.memoryId));
+    }
+
     const rows = this.db
       .select()
       .from(memoryEvents)
-      .where(params?.memoryId ? eq(memoryEvents.memoryId, params.memoryId) : undefined)
+      .where(and(...conditions))
       .orderBy(desc(memoryEvents.createdAt))
       .limit(params?.limit ?? 50)
       .all();
 
     return rows.map((row) => ({
       id: row.id,
+      ownerId: row.ownerId,
       eventType: row.eventType as MemoryEventType,
       memoryId: row.memoryId ?? undefined,
       metadata: row.metadataJson
@@ -410,12 +694,13 @@ export class SqliteMemoryRepository implements MemoryRepository {
     }));
   }
 
-  async getMemoryOverview(): Promise<MemoryOverview> {
-    const profile = await this.getUserProfile();
+  async getMemoryOverview(ownerId?: string): Promise<MemoryOverview> {
+    const owner = this.resolveOwnerId(ownerId);
+    const profile = await this.getUserProfile(owner);
     const approvedMemories = this.db
       .select()
       .from(memories)
-      .where(eq(memories.approvalStatus, 'approved'))
+      .where(and(eq(memories.ownerId, owner), eq(memories.approvalStatus, 'approved')))
       .orderBy(desc(memories.updatedAt))
       .limit(50)
       .all()
@@ -424,13 +709,13 @@ export class SqliteMemoryRepository implements MemoryRepository {
     const pendingMemories = this.db
       .select()
       .from(memories)
-      .where(eq(memories.approvalStatus, 'pending'))
+      .where(and(eq(memories.ownerId, owner), eq(memories.approvalStatus, 'pending')))
       .orderBy(desc(memories.createdAt))
       .limit(50)
       .all()
       .map(mapMemoryRow);
 
-    const savedExamples = await this.getStyleExamples({ limit: 20 });
+    const savedExamples = await this.getStyleExamples({ ownerId: owner, limit: 20 });
 
     return {
       profile,

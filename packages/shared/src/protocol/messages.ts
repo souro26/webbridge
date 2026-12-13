@@ -26,6 +26,7 @@ export const StructuredErrorSchema = z.object({
     'ELEMENT_NOT_FOUND',
     'SENSITIVE_FIELD_BLOCKED',
     'CONFIRMATION_REQUIRED',
+    'PERMISSION_DENIED',
     'DATABASE_ERROR',
     'NOT_FOUND',
     'NOT_IMPLEMENTED',
@@ -92,6 +93,9 @@ export const ClientMemoryActionSchema = z.enum([
   'memory_save_feedback',
   'memory_update',
   'memory_delete',
+  'example_delete',
+  'profile_upsert',
+  'profile_delete',
 ]);
 
 export const ClientRequestMessageSchema = z.object({

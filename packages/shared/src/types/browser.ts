@@ -91,3 +91,34 @@ export interface NavigateResult {
   url: string;
   title: string;
 }
+
+export type ApprovalDecision = 'pending' | 'approved' | 'rejected' | 'expired' | 'consumed';
+
+export interface PendingApprovalSummary {
+  id: string;
+  action: 'browser_click';
+  tabId: number;
+  url: string;
+  origin: string;
+  targetDescription: string;
+  elementTag: string;
+  elementSelector: string;
+  elementText?: string;
+  consequences: string[];
+  status: ApprovalDecision;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export type SitePermissionDecision = 'allow' | 'block';
+
+export interface SitePermissionRule {
+  pattern: string;
+  decision: SitePermissionDecision;
+  updatedAt: string;
+}
+
+export interface SitePermissionConfig {
+  defaultPolicy: 'prompt_or_block' | 'allow_explicit_only';
+  rules: SitePermissionRule[];
+}

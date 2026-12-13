@@ -34,8 +34,8 @@ describe('shared schemas', () => {
   it('requires non-empty content in save_user_feedback', () => {
     const invalid = SaveUserFeedbackInputSchema.safeParse({
       taskCategory: 'cover_letter',
-      originalContent: '',
-      revisedContent: 'Updated draft',
+      originalContent: 'Original draft',
+      revisedContent: '',
     });
     expect(invalid.success).toBe(false);
   });
