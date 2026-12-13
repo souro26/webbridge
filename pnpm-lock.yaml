@@ -135,6 +135,9 @@ importers:
 
   packages/shared:
     dependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.11.0
+        version: 1.32.2(zod@3.25.76)
       zod:
         specifier: ^3.24.2
         version: 3.25.76
