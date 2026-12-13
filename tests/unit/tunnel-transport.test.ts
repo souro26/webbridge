@@ -426,4 +426,243 @@ describe('RemoteTunnelClient and TunnelSessionTransport', () => {
 
     await client.stop();
   });
+
+  it('rejects unsolicited, mismatched, stale, and duplicate auth acknowledgements', async () => {
+    const creds = generateDeviceIdentity('user-1');
+    const verifier = new TunnelChallengeVerifier();
+    const sockets: FakeTunnelSocket[] = [];
+    const { browserController, memoryRepository } = createDeps();
+
+    const client = new RemoteTunnelClient({
+      gatewayUrl: 'wss://gateway.example/tunnel',
+      credentials: creds,
+      clientVersion: '0.2.0',
+      createSocket: () => {
+        const s = new FakeTunnelSocket();
+        sockets.push(s);
+        return s;
+      },
+      createSessionServer: () =>
+        createWebBridgeMcpServer({ browserController, memoryRepository }),
+      logger: noopLogger,
+      calculateBackoffMs: () => 100,
+    });
+
+    client.start();
+
+    // 1. Unsolicited auth_ack before any tunnel_challenge is rejected
+    const s1 = sockets[0]!;
+    s1.simulateOpen();
+    s1.simulateMessage({
+      type: 'tunnel_auth_ack',
+      challengeId: randomUUID(),
+      authenticated: true,
+      deviceId: creds.deviceId,
+      timestamp: new Date().toISOString(),
+    });
+    await flushMicrotasks();
+    expect(s1.closedWith?.code).toBe(4001);
+    expect(client.isConnected()).toBe(false);
+
+    // 2. Mismatched challengeId in auth_ack is rejected
+    await vi.advanceTimersByTimeAsync(150);
+    const s2 = sockets[1]!;
+    s2.simulateOpen();
+    const c2 = verifier.createChallenge('https://gateway.example', 'conn-2');
+    s2.simulateMessage(c2);
+    s2.simulateMessage({
+      type: 'tunnel_auth_ack',
+      challengeId: randomUUID(), // wrong challengeId
+      authenticated: true,
+      deviceId: creds.deviceId,
+      timestamp: new Date().toISOString(),
+    });
+    await flushMicrotasks();
+    expect(s2.closedWith?.code).toBe(4001);
+    expect(client.isConnected()).toBe(false);
+
+    // 3. Stale challengeId from s2 is rejected on s3
+    await vi.advanceTimersByTimeAsync(150);
+    const s3 = sockets[2]!;
+    s3.simulateOpen();
+    const c3 = verifier.createChallenge('https://gateway.example', 'conn-3');
+    s3.simulateMessage(c3);
+    s3.simulateMessage({
+      type: 'tunnel_auth_ack',
+      challengeId: c2.challengeId, // stale from s2
+      authenticated: true,
+      deviceId: creds.deviceId,
+      timestamp: new Date().toISOString(),
+    });
+    await flushMicrotasks();
+    expect(s3.closedWith?.code).toBe(4001);
+    expect(client.isConnected()).toBe(false);
+
+    // 4. Duplicate tunnel_challenge before ack is rejected
+    await vi.advanceTimersByTimeAsync(150);
+    const s4 = sockets[3]!;
+    s4.simulateOpen();
+    s4.simulateMessage(verifier.createChallenge('https://gateway.example', 'conn-4a'));
+    s4.simulateMessage(verifier.createChallenge('https://gateway.example', 'conn-4b'));
+    await flushMicrotasks();
+    expect(s4.closedWith?.code).toBe(4002);
+    expect(client.isConnected()).toBe(false);
+
+    // 5. Valid handshake succeeds, and duplicate tunnel_auth_ack afterwards is ignored safely
+    await vi.advanceTimersByTimeAsync(150);
+    const s5 = sockets[4]!;
+    s5.simulateOpen();
+    const c5 = verifier.createChallenge('https://gateway.example', 'conn-5');
+    s5.simulateMessage(c5);
+    s5.simulateMessage({
+      type: 'tunnel_auth_ack',
+      challengeId: c5.challengeId,
+      authenticated: true,
+      deviceId: creds.deviceId,
+      timestamp: new Date().toISOString(),
+    });
+    await flushMicrotasks();
+    expect(client.isConnected()).toBe(true);
+    s5.simulateMessage({
+      type: 'tunnel_auth_ack',
+      challengeId: c5.challengeId,
+      authenticated: true,
+      deviceId: creds.deviceId,
+      timestamp: new Date().toISOString(),
+    });
+    await flushMicrotasks();
+    expect(client.isConnected()).toBe(true);
+
+    await client.stop();
+  });
+
+  it('handles session_open and immediate mcp_frame back-to-back and enforces session and pending-request limits', async () => {
+    const creds = generateDeviceIdentity('user-1');
+    const verifier = new TunnelChallengeVerifier();
+    const sockets: FakeTunnelSocket[] = [];
+    const { browserController, memoryRepository } = createDeps();
+
+    // Keep browser_click pending to test maxPendingRequestsPerSession
+    vi.mocked(browserController.click).mockImplementation(() => new Promise(() => {}));
+
+    const client = new RemoteTunnelClient({
+      gatewayUrl: 'wss://gateway.example/tunnel',
+      credentials: creds,
+      clientVersion: '0.2.0',
+      maxActiveSessions: 2,
+      maxPendingRequestsPerSession: 2,
+      createSocket: () => {
+        const s = new FakeTunnelSocket();
+        sockets.push(s);
+        return s;
+      },
+      createSessionServer: () =>
+        createWebBridgeMcpServer({ browserController, memoryRepository }),
+      logger: noopLogger,
+    });
+
+    client.start();
+    const sock = sockets[0]!;
+    authenticateSocket(sock, verifier, creds.publicKeyPem, 'conn-1');
+
+    // Back-to-back session_open + initialize mcp_frame without waiting between them
+    const s1 = randomUUID();
+    const corrInit = randomUUID();
+    sock.simulateMessage({
+      type: 'session_open',
+      sessionId: s1,
+      userId: creds.userId,
+      deviceId: creds.deviceId,
+      timestamp: new Date().toISOString(),
+    });
+    sock.simulateMessage({
+      type: 'mcp_frame',
+      sessionId: s1,
+      correlationId: corrInit,
+      deviceId: creds.deviceId,
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'RaceTest', version: '1.0' },
+        },
+      },
+      timestamp: new Date().toISOString(),
+    });
+    await flushMicrotasks();
+
+    const initResp = sock.sent
+      .map((raw) => JSON.parse(raw) as { type: string; correlationId?: string })
+      .find((m) => m.type === 'mcp_frame' && m.correlationId === corrInit);
+    expect(initResp).toBeDefined();
+
+    // Enforce maxPendingRequestsPerSession (2)
+    sock.simulateMessage({
+      type: 'mcp_frame',
+      sessionId: s1,
+      correlationId: randomUUID(),
+      deviceId: creds.deviceId,
+      payload: {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'browser_click', arguments: { selector: '#a' } },
+      },
+      timestamp: new Date().toISOString(),
+    });
+    sock.simulateMessage({
+      type: 'mcp_frame',
+      sessionId: s1,
+      correlationId: randomUUID(),
+      deviceId: creds.deviceId,
+      payload: {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'browser_click', arguments: { selector: '#b' } },
+      },
+      timestamp: new Date().toISOString(),
+    });
+    // 3rd concurrent request exceeds limit of 2 -> dropped, click not called a 3rd time
+    sock.simulateMessage({
+      type: 'mcp_frame',
+      sessionId: s1,
+      correlationId: randomUUID(),
+      deviceId: creds.deviceId,
+      payload: {
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: { name: 'browser_click', arguments: { selector: '#c' } },
+      },
+      timestamp: new Date().toISOString(),
+    });
+    await flushMicrotasks();
+    expect(browserController.click).toHaveBeenCalledTimes(2);
+
+    // Enforce maxActiveSessions (2)
+    const s2 = randomUUID();
+    const s3 = randomUUID();
+    sock.simulateMessage({
+      type: 'session_open',
+      sessionId: s2,
+      userId: creds.userId,
+      deviceId: creds.deviceId,
+      timestamp: new Date().toISOString(),
+    });
+    sock.simulateMessage({
+      type: 'session_open',
+      sessionId: s3,
+      userId: creds.userId,
+      deviceId: creds.deviceId,
+      timestamp: new Date().toISOString(),
+    });
+    await flushMicrotasks();
+    expect(client.getActiveSessionCount()).toBe(2);
+
+    await client.stop();
+  });
 });

@@ -71,25 +71,55 @@ export class DevFileDeviceCredentialStore implements DeviceCredentialStore {
       return null;
     }
     const raw = fs.readFileSync(this.filePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<DeviceCredentials>;
+    let parsed: Partial<DeviceCredentials>;
+    try {
+      parsed = JSON.parse(raw) as Partial<DeviceCredentials>;
+    } catch {
+      throw new WebBridgeError('VALIDATION_ERROR', 'Corrupted device credential file: invalid JSON');
+    }
+
     if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
       typeof parsed.deviceId !== 'string' ||
+      parsed.deviceId.trim().length === 0 ||
       typeof parsed.userId !== 'string' ||
+      parsed.userId.trim().length === 0 ||
       typeof parsed.publicKeyPem !== 'string' ||
       typeof parsed.privateKeyPem !== 'string' ||
-      typeof parsed.createdAt !== 'string'
+      typeof parsed.createdAt !== 'string' ||
+      Number.isNaN(Date.parse(parsed.createdAt))
     ) {
       throw new WebBridgeError('VALIDATION_ERROR', 'Corrupted device credential file');
     }
+
+    try {
+      const pub = createPublicKey(parsed.publicKeyPem);
+      const priv = createPrivateKey(parsed.privateKeyPem);
+      if (pub.asymmetricKeyType !== 'ed25519' || priv.asymmetricKeyType !== 'ed25519') {
+        throw new Error('Non-Ed25519 key');
+      }
+    } catch {
+      throw new WebBridgeError('VALIDATION_ERROR', 'Corrupted device credential file: invalid Ed25519 keypair');
+    }
+
     return parsed as DeviceCredentials;
   }
 
   async save(credentials: DeviceCredentials): Promise<void> {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    fs.writeFileSync(this.filePath, `${JSON.stringify(credentials, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    const dir = path.dirname(this.filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, `${JSON.stringify(credentials, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpPath, this.filePath);
+    } catch (err) {
+      fs.rmSync(tmpPath, { force: true });
+      throw err;
+    }
   }
 
   async delete(): Promise<void> {

@@ -147,8 +147,27 @@ describe('Ed25519 device authentication and credential stores', () => {
     const fileStore = new DevFileDeviceCredentialStore(path.join(dir, 'device-key.json'));
     await fileStore.save(creds);
     expect((await fileStore.load())?.publicKeyPem).toBe(creds.publicKeyPem);
+    expect(fs.readdirSync(dir)).toEqual(['device-key.json']);
     await fileStore.delete();
     expect(await fileStore.load()).toBeNull();
+
+    // Corrupted / partial credential files are rejected cleanly
+    const corruptPath = path.join(dir, 'corrupt.json');
+    const corruptStore = new DevFileDeviceCredentialStore(corruptPath);
+    fs.writeFileSync(corruptPath, '{"deviceId": "dev-1"');
+    await expect(corruptStore.load()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    fs.writeFileSync(
+      corruptPath,
+      JSON.stringify({
+        deviceId: 'dev-1',
+        userId: 'user-1',
+        publicKeyPem: 'not-a-pem',
+        privateKeyPem: 'not-a-pem',
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    await expect(corruptStore.load()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
   });
 
   it('verifies valid Ed25519 challenge-response and rejects replay, expiry, wrong context, or wrong key', () => {

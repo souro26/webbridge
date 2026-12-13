@@ -32,10 +32,16 @@ export type TunnelState =
   | 'reconnecting'
   | 'stopped';
 
+export const DEFAULT_MAX_ACTIVE_SESSIONS = 16;
+export const DEFAULT_MAX_PENDING_REQUESTS_PER_SESSION = 32;
+export const DEFAULT_MAX_PRE_START_FRAMES = 16;
+
 export interface TunnelSessionTransportOptions {
   sessionId: string;
   userId: string;
   deviceId: string;
+  maxPendingRequests?: number;
+  maxPreStartFrames?: number;
   isTunnelConnected: () => boolean;
   sendEnvelope: (message: TunnelMcpFrameMessage) => void;
   onSessionClosed?: (sessionId: string) => void;
@@ -57,29 +63,51 @@ export class TunnelSessionTransport implements Transport {
 
   private started = false;
   private closed = false;
+  private readonly maxPendingRequests: number;
+  private readonly maxPreStartFrames: number;
   private readonly pendingCorrelations = new Map<string | number, string>();
+  private readonly preStartBuffer: TunnelMcpFrameMessage[] = [];
 
   constructor(private readonly options: TunnelSessionTransportOptions) {
     this.sessionId = options.sessionId;
     this.userId = options.userId;
     this.deviceId = options.deviceId;
+    this.maxPendingRequests = options.maxPendingRequests ?? DEFAULT_MAX_PENDING_REQUESTS_PER_SESSION;
+    this.maxPreStartFrames = options.maxPreStartFrames ?? DEFAULT_MAX_PRE_START_FRAMES;
   }
 
   async start(): Promise<void> {
     if (this.closed) {
       throw new WebBridgeError('TRANSPORT_DISCONNECTED', `Session ${this.sessionId} is closed`);
     }
+    if (this.started) return;
     this.started = true;
+
+    while (this.preStartBuffer.length > 0 && !this.closed) {
+      const buffered = this.preStartBuffer.shift();
+      if (buffered) {
+        this.deliverInboundFrame(buffered);
+      }
+    }
   }
 
   deliverInboundFrame(frame: TunnelMcpFrameMessage): void {
-    if (this.closed || !this.started) {
+    if (this.closed) {
       return;
     }
     if (frame.sessionId !== this.sessionId || frame.deviceId !== this.deviceId) {
       this.onerror?.(
         new WebBridgeError('VALIDATION_ERROR', 'Session/device mismatch on inbound MCP frame'),
       );
+      return;
+    }
+
+    if (!this.started) {
+      if (this.preStartBuffer.length >= this.maxPreStartFrames) {
+        this.failAndClose('Session pre-start buffer limit exceeded');
+        return;
+      }
+      this.preStartBuffer.push(frame);
       return;
     }
 
@@ -90,6 +118,15 @@ export class TunnelSessionTransport implements Transport {
           new WebBridgeError(
             'VALIDATION_ERROR',
             `Duplicate in-flight JSON-RPC request id ${String(msg.id)} in session ${this.sessionId}`,
+          ),
+        );
+        return;
+      }
+      if (this.pendingCorrelations.size >= this.maxPendingRequests) {
+        this.onerror?.(
+          new WebBridgeError(
+            'VALIDATION_ERROR',
+            `Pending request limit (${this.maxPendingRequests}) exceeded in session ${this.sessionId}`,
           ),
         );
         return;
@@ -133,6 +170,7 @@ export class TunnelSessionTransport implements Transport {
 
   failAndClose(reason: string): void {
     if (this.closed) return;
+    this.preStartBuffer.length = 0;
     if (this.pendingCorrelations.size > 0) {
       this.onerror?.(
         new WebBridgeError(
@@ -148,6 +186,7 @@ export class TunnelSessionTransport implements Transport {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.preStartBuffer.length = 0;
     this.pendingCorrelations.clear();
     this.options.onSessionClosed?.(this.sessionId);
     this.onclose?.();
@@ -162,6 +201,8 @@ export interface RemoteTunnelClientOptions {
   createSessionServer: (transport: TunnelSessionTransport) => McpServer;
   logger: Logger;
   maxFrameBytes?: number;
+  maxActiveSessions?: number;
+  maxPendingRequestsPerSession?: number;
   authTimeoutMs?: number;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
@@ -191,6 +232,7 @@ export class RemoteTunnelClient {
   private activeSocket: TunnelSocketLike | null = null;
   private generation = 0;
   private authenticated = false;
+  private pendingChallengeId: string | null = null;
   private stopped = false;
 
   private authTimer: ReturnType<typeof setTimeout> | null = null;
@@ -203,6 +245,8 @@ export class RemoteTunnelClient {
 
   private readonly sessions = new Map<string, ActiveRemoteSession>();
   private readonly maxFrameBytes: number;
+  private readonly maxActiveSessions: number;
+  private readonly maxPendingRequestsPerSession: number;
   private readonly authTimeoutMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
@@ -210,6 +254,9 @@ export class RemoteTunnelClient {
 
   constructor(private readonly options: RemoteTunnelClientOptions) {
     this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_TUNNEL_MAX_FRAME_BYTES;
+    this.maxActiveSessions = options.maxActiveSessions ?? DEFAULT_MAX_ACTIVE_SESSIONS;
+    this.maxPendingRequestsPerSession =
+      options.maxPendingRequestsPerSession ?? DEFAULT_MAX_PENDING_REQUESTS_PER_SESSION;
     this.authTimeoutMs = options.authTimeoutMs ?? 5_000;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 10_000;
@@ -254,6 +301,7 @@ export class RemoteTunnelClient {
     this.generation += 1;
     this.clearAllTimers();
     this.authenticated = false;
+    this.pendingChallengeId = null;
     await this.closeAllSessions('Companion tunnel stopped');
 
     if (this.activeSocket) {
@@ -286,6 +334,7 @@ export class RemoteTunnelClient {
     this.clearReconnectTimer();
     const currentGen = ++this.generation;
     this.authenticated = false;
+    this.pendingChallengeId = null;
     this.setState('connecting');
 
     const sock = this.options.createSocket(this.options.gatewayUrl);
@@ -319,6 +368,7 @@ export class RemoteTunnelClient {
       this.clearConnectionTimers();
       this.activeSocket = null;
       this.authenticated = false;
+      this.pendingChallengeId = null;
       void this.closeAllSessions('Tunnel connection closed');
 
       if (this.stopped) {
@@ -355,6 +405,12 @@ export class RemoteTunnelClient {
 
     if (!this.authenticated) {
       if (msg.type === 'tunnel_challenge') {
+        if (this.pendingChallengeId !== null) {
+          this.options.logger.warn('Rejected duplicate tunnel challenge before auth ack');
+          sock.close(4002, 'Duplicate tunnel challenge');
+          return;
+        }
+        this.pendingChallengeId = msg.challengeId;
         const authMsg = signTunnelChallenge(
           msg,
           this.options.credentials,
@@ -366,6 +422,16 @@ export class RemoteTunnelClient {
 
       if (msg.type === 'tunnel_auth_ack') {
         this.clearAuthTimer();
+        if (this.pendingChallengeId === null || msg.challengeId !== this.pendingChallengeId) {
+          this.pendingChallengeId = null;
+          this.options.logger.warn('Rejected unsolicited or mismatched tunnel auth ack', {
+            receivedChallengeId: msg.challengeId,
+          });
+          sock.close(4001, 'Mismatched or unsolicited auth ack');
+          return;
+        }
+        this.pendingChallengeId = null;
+
         if (!msg.authenticated || msg.deviceId !== this.options.credentials.deviceId) {
           this.options.logger.warn('Remote tunnel authentication rejected', {
             code: msg.error?.code,
@@ -446,10 +512,19 @@ export class RemoteTunnelClient {
       return;
     }
 
+    if (this.sessions.size >= this.maxActiveSessions) {
+      this.options.logger.warn('Rejected session_open: active session limit reached', {
+        sessionId,
+        maxActiveSessions: this.maxActiveSessions,
+      });
+      return;
+    }
+
     const transport = new TunnelSessionTransport({
       sessionId,
       userId,
       deviceId,
+      maxPendingRequests: this.maxPendingRequestsPerSession,
       isTunnelConnected: () => this.isConnected(),
       sendEnvelope: (envelope) => this.sendEnvelope(envelope),
       onSessionClosed: (closedId) => {
