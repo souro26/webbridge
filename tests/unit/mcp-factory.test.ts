@@ -3,10 +3,14 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { BrowserController } from '@webbridge/browser-core';
 import type { MemoryRepository } from '@webbridge/memory-core';
+import { WebBridgeError } from '@webbridge/shared';
 import { createWebBridgeMcpServer } from '../../apps/mcp-server/src/services/server.js';
 
 describe('createWebBridgeMcpServer factory', () => {
   it('registers all 13 tools and delegates to injected dependencies', async () => {
+    const samplePngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
     const browserController: BrowserController = {
       getTabs: vi.fn(async () => ({
         tabs: [{ id: 1, windowId: 1, title: 'T', url: 'https://example.com', active: true, index: 0 }],
@@ -17,7 +21,22 @@ describe('createWebBridgeMcpServer factory', () => {
       getPage: vi.fn(),
       click: vi.fn(),
       type: vi.fn(),
-      screenshot: vi.fn(),
+      screenshot: vi.fn(async (input: { format?: 'png' | 'jpeg' }) => {
+        if (input.format === 'png') {
+          return {
+            tabId: 1,
+            mimeType: 'image/png' as const,
+            dataBase64: samplePngBase64,
+            capturedAt: new Date().toISOString(),
+          };
+        }
+        return {
+          tabId: 1,
+          mimeType: 'image/jpeg' as const,
+          dataBase64: '/9j/4AAQSkZJRgABAQAAAQABAAD/',
+          capturedAt: new Date().toISOString(),
+        };
+      }),
     } as unknown as BrowserController;
 
     const memoryRepository: MemoryRepository = {
@@ -51,6 +70,39 @@ describe('createWebBridgeMcpServer factory', () => {
     const profileRes = await client.callTool({ name: 'get_user_profile', arguments: {} });
     expect(profileRes.isError).toBeFalsy();
     expect(memoryRepository.getUserProfile).toHaveBeenCalledTimes(1);
+
+    // Native MCP ImageContent for JPEG and PNG screenshots
+    const jpegRes = await client.callTool({
+      name: 'browser_screenshot',
+      arguments: { format: 'jpeg' },
+    });
+    expect(jpegRes.isError).toBeFalsy();
+    const jpegImg = jpegRes.content.find((b) => b.type === 'image') as
+      | { type: 'image'; data: string; mimeType: string }
+      | undefined;
+    expect(jpegImg).toBeDefined();
+    expect(jpegImg?.mimeType).toBe('image/jpeg');
+    expect(jpegImg?.data).toBe('/9j/4AAQSkZJRgABAQAAAQABAAD/');
+
+    const pngRes = await client.callTool({
+      name: 'browser_screenshot',
+      arguments: { format: 'png' },
+    });
+    expect(pngRes.isError).toBeFalsy();
+    const pngImg = pngRes.content.find((b) => b.type === 'image') as
+      | { type: 'image'; data: string; mimeType: string }
+      | undefined;
+    expect(pngImg).toBeDefined();
+    expect(pngImg?.mimeType).toBe('image/png');
+    expect(Buffer.from(pngImg!.data, 'base64').toString('base64')).toBe(samplePngBase64);
+
+    // Structured error handling preserved on screenshot failure
+    vi.mocked(browserController.screenshot).mockRejectedValueOnce(
+      new WebBridgeError('TAB_NOT_FOUND', 'Target tab missing'),
+    );
+    const errRes = await client.callTool({ name: 'browser_screenshot', arguments: { tabId: 999 } });
+    expect(errRes.isError).toBe(true);
+    expect(JSON.parse((errRes.content[0] as { text: string }).text).code).toBe('TAB_NOT_FOUND');
 
     await client.close();
     await mcpServer.close();

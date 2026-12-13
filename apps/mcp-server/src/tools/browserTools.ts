@@ -1,4 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { ImageContent, TextContent } from '@modelcontextprotocol/sdk/types.js';
 import type { BrowserController } from '@webbridge/browser-core';
 import {
   BrowserClickInputSchema,
@@ -131,7 +132,23 @@ export function registerBrowserTools(server: McpServer, controller: BrowserContr
     BrowserScreenshotInputSchema.shape,
     async (args) => {
       try {
-        return formatToolSuccess(await controller.screenshot(args));
+        const result = await controller.screenshot(args);
+        const imageBlock: ImageContent = {
+          type: 'image',
+          data: result.dataBase64,
+          mimeType: result.mimeType,
+        };
+        const metadataBlock: TextContent = {
+          type: 'text',
+          text: JSON.stringify({
+            tabId: result.tabId,
+            mimeType: result.mimeType,
+            capturedAt: result.capturedAt,
+          }),
+        };
+        return {
+          content: [imageBlock, metadataBlock],
+        };
       } catch (err) {
         return formatToolError(err);
       }

@@ -182,18 +182,19 @@ test('full Milestone 2 E2E: browser automation, DOM guards, screenshot, sidepane
     };
     expect(updatedPage.text).toContain('Greeted: Ada Lovelace');
 
-    // 11. Take a screenshot
+    // 11. Take a screenshot (native MCP ImageContent)
     const shotRes = await mcpClient.callTool({
       name: 'browser_screenshot',
       arguments: { tabId: targetTabId, format: 'jpeg' },
     });
     expect(shotRes.isError, JSON.stringify(shotRes)).toBeFalsy();
-    const shotPayload = JSON.parse((shotRes.content[0] as { text: string }).text) as {
-      mimeType: string;
-      dataBase64: string;
-    };
-    expect(shotPayload.mimeType).toBe('image/jpeg');
-    expect(shotPayload.dataBase64.length).toBeGreaterThan(100);
+    const imageBlock = shotRes.content.find((block) => block.type === 'image') as
+      | { type: 'image'; data: string; mimeType: string }
+      | undefined;
+    expect(imageBlock).toBeDefined();
+    expect(imageBlock!.mimeType).toBe('image/jpeg');
+    expect(imageBlock!.data.length).toBeGreaterThan(100);
+    expect(Buffer.from(imageBlock!.data, 'base64').byteLength).toBeGreaterThan(0);
 
     // 12. Save feedback via MCP -> deterministic extraction -> approve in Sidepanel UI -> retrieve via MCP
     const fbRes = await mcpClient.callTool({
