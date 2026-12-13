@@ -124,6 +124,38 @@ describe('Live MCP Server over stdio', () => {
     expect(ctxPayload.memories).toHaveLength(1);
     expect(ctxPayload.memories[0]?.id).toBe(savedPayload.pendingMemory.id);
 
+    // MND: unscoped get_relevant_context, get_style_examples, and default get_user_profile omit identity/broad collections
+    await client.callTool({
+      name: 'upsert_user_profile',
+      arguments: {
+        displayName: 'Private Name',
+        professionalBackground: 'Private Bio',
+        writingStyle: 'Concise',
+      },
+    });
+    const profileDefault = JSON.parse(
+      ((await client.callTool({ name: 'get_user_profile', arguments: {} })).content[0] as { text: string }).text,
+    ) as { profile: { displayName?: string; professionalBackground?: string; writingStyle?: string } };
+    expect(profileDefault.profile.displayName).toBeUndefined();
+    expect(profileDefault.profile.professionalBackground).toBeUndefined();
+    expect(profileDefault.profile.writingStyle).toBe('Concise');
+
+    const profileWithId = JSON.parse(
+      ((await client.callTool({ name: 'get_user_profile', arguments: { includeIdentity: true } })).content[0] as { text: string }).text,
+    ) as { profile: { displayName?: string; professionalBackground?: string } };
+    expect(profileWithId.profile.displayName).toBe('Private Name');
+    expect(profileWithId.profile.professionalBackground).toBe('Private Bio');
+
+    const unscopedCtx = JSON.parse(
+      ((await client.callTool({ name: 'get_relevant_context', arguments: {} })).content[0] as { text: string }).text,
+    ) as { memories: unknown[] };
+    expect(unscopedCtx.memories).toEqual([]);
+
+    const unscopedExamples = JSON.parse(
+      ((await client.callTool({ name: 'get_style_examples', arguments: {} })).content[0] as { text: string }).text,
+    ) as { examples: unknown[] };
+    expect(unscopedExamples.examples).toEqual([]);
+
     // Browser tool without extension connected returns structured TRANSPORT_DISCONNECTED
     const browserRes = await client.callTool({
       name: 'browser_get_tabs',

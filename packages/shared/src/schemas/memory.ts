@@ -57,7 +57,13 @@ export const StyleExampleSchema = z.object({
   createdAt: z.string().datetime(),
 });
 
-export const GetUserProfileInputSchema = z.object({});
+export const GetUserProfileInputSchema = z.object({
+  includeIdentity: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe('Include displayName and professionalBackground; omitted by default for Minimum Necessary Disclosure'),
+});
 
 export const GetUserProfileOutputSchema = z.object({
   profile: UserProfileSchema.nullable(),
@@ -88,8 +94,8 @@ export const GetRelevantContextOutputSchema = z.object({
 });
 
 export const GetStyleExamplesInputSchema = z.object({
-  taskCategory: z.string().optional().describe('Optional task category filter (e.g. cover_letter, email)'),
-  limit: z.number().int().positive().max(20).optional().default(5),
+  taskCategory: z.string().min(1).optional().describe('Task category filter (e.g. cover_letter, email); required for scoped retrieval'),
+  limit: z.number().int().positive().max(5).optional().default(3),
 });
 
 export const GetStyleExamplesOutputSchema = z.object({

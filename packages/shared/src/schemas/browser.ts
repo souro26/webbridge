@@ -4,7 +4,7 @@ export const TabInfoSchema = z.object({
   id: z.number().int(),
   windowId: z.number().int(),
   title: z.string(),
-  url: z.string(),
+  url: z.string().optional(),
   active: z.boolean(),
   index: z.number().int().nonnegative(),
 });
@@ -16,8 +16,16 @@ export const WindowInfoSchema = z.object({
   tabCount: z.number().int().nonnegative(),
 });
 
+export const BrowserGetTabsScopeSchema = z.enum(['active', 'query', 'window', 'all']);
+
 export const BrowserGetTabsInputSchema = z.object({
-  windowId: z.number().int().optional().describe('Optional window ID to filter tabs'),
+  scope: BrowserGetTabsScopeSchema.optional()
+    .default('active')
+    .describe('Disclosure scope: "active" (default, active tab only), "query" (match query locally), "window" (tabs in windowId), or "all" (explicitly request all permitted tabs)'),
+  query: z.string().min(1).max(200).optional().describe('Search query matched locally against tab title and host when scope is "query"'),
+  windowId: z.number().int().optional().describe('Target window ID when scope is "window"'),
+  includeUrl: z.boolean().optional().default(false).describe('Opt-in URL disclosure; omitted by default when tab ID and title suffice'),
+  limit: z.number().int().positive().max(50).optional().default(10).describe('Maximum number of matching tabs to return'),
 });
 
 export const BrowserGetTabsOutputSchema = z.object({
@@ -68,8 +76,9 @@ export const SemanticElementSchema = z.object({
 
 export const BrowserGetPageInputSchema = z.object({
   tabId: z.number().int().optional().describe('Target tab ID; defaults to active tab'),
-  includeHtml: z.boolean().optional().default(false).describe('Include raw HTML in addition to extracted text'),
-  includeElements: z.boolean().optional().default(true).describe('Include semantic interactive elements with webbridge IDs'),
+  selector: z.string().min(1).optional().describe('Optional CSS selector to scope extraction to a specific page region'),
+  includeHtml: z.boolean().optional().default(false).describe('Include sanitized HTML of the target subtree (strips scripts, styles, hidden inputs, and hidden nodes)'),
+  includeElements: z.boolean().optional().default(true).describe('Include visible semantic interactive elements within the target scope'),
   maxLength: z.number().int().positive().max(200_000).optional().default(50_000),
 });
 
@@ -116,9 +125,19 @@ export const BrowserTypeOutputSchema = z.object({
   characterCount: z.number().int().nonnegative(),
 });
 
+export const ScreenshotClipSchema = z.object({
+  x: z.number().nonnegative(),
+  y: z.number().nonnegative(),
+  width: z.number().positive(),
+  height: z.number().positive(),
+});
+
 export const BrowserScreenshotInputSchema = z.object({
   tabId: z.number().int().optional().describe('Target tab ID; defaults to active tab'),
   format: z.enum(['png', 'jpeg']).optional().default('jpeg'),
+  selector: z.string().min(1).optional().describe('Optional CSS selector of an element to crop the screenshot to locally'),
+  elementId: z.string().min(1).optional().describe('Optional semantic elementId to crop the screenshot to locally'),
+  clip: ScreenshotClipSchema.optional().describe('Optional viewport-relative pixel region to crop locally'),
 });
 
 export const BrowserScreenshotOutputSchema = z.object({
@@ -126,4 +145,7 @@ export const BrowserScreenshotOutputSchema = z.object({
   mimeType: z.enum(['image/png', 'image/jpeg']),
   dataBase64: z.string(),
   capturedAt: z.string().datetime(),
+  cropped: z.boolean().optional(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
 });

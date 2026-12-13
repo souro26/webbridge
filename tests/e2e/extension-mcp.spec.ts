@@ -129,6 +129,24 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
           </form>
           <div id="status">Idle</div>
           <div id="order-status">Pending</div>
+          <section id="scoped-region">
+            <h2>Scoped Section</h2>
+            <p>Scoped content only</p>
+            <input type="hidden" name="csrf" value="secret-csrf-token" />
+            <script>window.__secretToken = 'script-secret';</script>
+            <style>.x { color: red; }</style>
+            <div hidden>Hidden attribute text</div>
+            <div aria-hidden="true">Aria hidden text</div>
+            <button id="visible-scoped-btn" type="button">Scoped Action</button>
+            <button id="vis-hidden-btn" type="button" style="visibility: hidden">Invisible Vis</button>
+            <button id="disp-none-btn" type="button" style="display: none">Invisible Disp</button>
+            <button id="zero-op-btn" type="button" style="opacity: 0">Invisible Opacity</button>
+          </section>
+          <section id="unrelated-region">
+            <h2>Unrelated Section</h2>
+            <p>Do not disclose this unrelated text</p>
+            <button id="unrelated-btn" type="button">Unrelated Action</button>
+          </section>
         </body>
       </html>`);
   });
@@ -251,6 +269,36 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     expect(pagePayload.title).toBe('WebBridge E2E Target');
     expect(pagePayload.contentTrust).toBe('untrusted_webpage_content');
     expect(pagePayload.elements.length).toBeGreaterThanOrEqual(4);
+
+    // 8b. MND: Invisible elements are excluded from elements
+    const elementIds = pagePayload.elements.map((e) => e.text ?? '');
+    expect(elementIds).toContain('Scoped Action');
+    expect(elementIds).not.toContain('Invisible Vis');
+    expect(elementIds).not.toContain('Invisible Disp');
+    expect(elementIds).not.toContain('Invisible Opacity');
+
+    // 8c. MND: Selector-scoped extraction excludes unrelated regions and strips hidden inputs/scripts/styles
+    const scopedPageRes = await mcpClient.callTool({
+      name: 'browser_get_page',
+      arguments: { tabId: targetTabId, selector: '#scoped-region', includeHtml: true },
+    });
+    expect(scopedPageRes.isError).toBeFalsy();
+    const scopedPayload = JSON.parse((scopedPageRes.content[0] as { text: string }).text) as {
+      text: string;
+      html?: string;
+      elements: Array<{ text?: string }>;
+    };
+    expect(scopedPayload.text).toContain('Scoped content only');
+    expect(scopedPayload.text).not.toContain('Do not disclose this unrelated text');
+    expect(scopedPayload.elements.map((e) => e.text)).not.toContain('Unrelated Action');
+    expect(scopedPayload.html).toBeDefined();
+    expect(scopedPayload.html).not.toContain('secret-csrf-token');
+    expect(scopedPayload.html).not.toContain('script-secret');
+    expect(scopedPayload.html).not.toContain('<script');
+    expect(scopedPayload.html).not.toContain('<style');
+    expect(scopedPayload.html).not.toContain('Hidden attribute text');
+    expect(scopedPayload.html).not.toContain('Aria hidden text');
+    expect(scopedPayload.html).not.toContain('Do not disclose this unrelated text');
 
     // 9. Sensitive fields blocked (password, OTP, CVV, hidden), ordinary field succeeds
     const typeRes = await mcpClient.callTool({
@@ -417,6 +465,7 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     await expect(pizzaPage!.locator('#pizza-status')).toHaveText('Draft');
 
     // 14b. Allowed URL redirecting to a blocked origin returns PERMISSION_DENIED without leaking destination URL or title
+    // Verified for browser_navigate, browser_new_tab, and browser_new_window
     const redirectTabRes = await mcpClient.callTool({
       name: 'browser_new_tab',
       arguments: { url: targetUrl, active: true },
@@ -433,6 +482,112 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     expect(JSON.parse(redirectText).code).toBe('PERMISSION_DENIED');
     expect(redirectText).not.toContain(blockedTargetUrl);
     expect(redirectText).not.toContain('Blocked Secret Inbox');
+
+    const redirectNewTabRes = await mcpClient.callTool({
+      name: 'browser_new_tab',
+      arguments: { url: `http://${hostPort}/redirect-blocked`, active: true },
+    });
+    expect(redirectNewTabRes.isError).toBe(true);
+    const redirectNewTabText = (redirectNewTabRes.content[0] as { text: string }).text;
+    expect(JSON.parse(redirectNewTabText).code).toBe('PERMISSION_DENIED');
+    expect(redirectNewTabText).not.toContain(blockedTargetUrl);
+    expect(redirectNewTabText).not.toContain('Blocked Secret Inbox');
+
+    const redirectNewWinRes = await mcpClient.callTool({
+      name: 'browser_new_window',
+      arguments: { url: `http://${hostPort}/redirect-blocked`, focused: false },
+    });
+    expect(redirectNewWinRes.isError).toBe(true);
+    const redirectNewWinText = (redirectNewWinRes.content[0] as { text: string }).text;
+    expect(JSON.parse(redirectNewWinText).code).toBe('PERMISSION_DENIED');
+    expect(redirectNewWinText).not.toContain(blockedTargetUrl);
+    expect(redirectNewWinText).not.toContain('Blocked Secret Inbox');
+
+    // 14c. MND: browser_get_tabs scopes (active, query, all) & opt-in URL & blocked tab exclusion
+    const unpermittedTab = await context.newPage();
+    await unpermittedTab.goto(blockedTargetUrl);
+
+    // Ensure pizza tab (targetTabId) is backgrounded while a second permitted tab is active
+    const secondPermittedRes = await mcpClient.callTool({
+      name: 'browser_new_tab',
+      arguments: { url: targetUrl, active: true },
+    });
+    const activePermittedTabId = (
+      JSON.parse((secondPermittedRes.content[0] as { text: string }).text) as { tab: { id: number } }
+    ).tab.id;
+
+    // Default active scope returns only 1 active tab, omits URL when includeUrl is false
+    const activeTabsRes = await mcpClient.callTool({
+      name: 'browser_get_tabs',
+      arguments: {},
+    });
+    const activeTabsPayload = JSON.parse((activeTabsRes.content[0] as { text: string }).text) as {
+      tabs: Array<{ id: number; title: string; url?: string }>;
+    };
+    expect(activeTabsPayload.tabs).toHaveLength(1);
+    expect(activeTabsPayload.tabs[0]?.id).toBe(activePermittedTabId);
+    expect(activeTabsPayload.tabs[0]?.url).toBeUndefined();
+
+    // Query scope returns only matching permitted tabs (never blocked tabs)
+    const queryTabsRes = await mcpClient.callTool({
+      name: 'browser_get_tabs',
+      arguments: { scope: 'query', query: 'Pizza' },
+    });
+    const queryTabsPayload = JSON.parse((queryTabsRes.content[0] as { text: string }).text) as {
+      tabs: Array<{ id: number; title: string }>;
+    };
+    expect(queryTabsPayload.tabs).toHaveLength(1);
+    expect(queryTabsPayload.tabs[0]?.id).toBe(targetTabId);
+
+    // Query scope without query fails validation instead of falling back to all
+    const invalidQueryRes = await mcpClient.callTool({
+      name: 'browser_get_tabs',
+      arguments: { scope: 'query' },
+    });
+    expect(invalidQueryRes.isError).toBe(true);
+
+    // Explicit all scope returns permitted tabs with opt-in URLs, never blocked tab
+    const allTabsRes = await mcpClient.callTool({
+      name: 'browser_get_tabs',
+      arguments: { scope: 'all', includeUrl: true },
+    });
+    const allTabsPayload = JSON.parse((allTabsRes.content[0] as { text: string }).text) as {
+      tabs: Array<{ id: number; title: string; url?: string }>;
+    };
+    expect(allTabsPayload.tabs.length).toBeGreaterThanOrEqual(2);
+    expect(allTabsPayload.tabs.every((t) => Boolean(t.url))).toBe(true);
+    expect(allTabsPayload.tabs.some((t) => t.title.includes('Blocked Secret Inbox'))).toBe(false);
+
+    // 14d. MND: Region-cropped screenshot of background tab crops locally & restores previous active tab
+    const fullShotRes = await mcpClient.callTool({
+      name: 'browser_screenshot',
+      arguments: { tabId: targetTabId, format: 'png' },
+    });
+    expect(fullShotRes.isError).toBeFalsy();
+    const fullImg = fullShotRes.content.find((b) => b.type === 'image') as { data: string };
+
+    const regionShotRes = await mcpClient.callTool({
+      name: 'browser_screenshot',
+      arguments: { tabId: targetTabId, format: 'png', selector: '#pizza-submit' },
+    });
+    expect(regionShotRes.isError, JSON.stringify(regionShotRes)).toBeFalsy();
+    const regionImg = regionShotRes.content.find((b) => b.type === 'image') as { data: string; mimeType: string };
+    const regionMeta = JSON.parse(
+      (regionShotRes.content.find((b) => b.type === 'text') as { text: string }).text,
+    ) as { cropped?: boolean; width?: number; height?: number };
+    expect(regionImg.mimeType).toBe('image/png');
+    expect(regionMeta.cropped).toBe(true);
+    expect(regionMeta.width).toBeGreaterThan(0);
+    expect(regionMeta.height).toBeGreaterThan(0);
+    expect(Buffer.from(regionImg.data, 'base64').byteLength).toBeLessThan(
+      Buffer.from(fullImg.data, 'base64').byteLength,
+    );
+
+    // Active tab must be restored to activePermittedTabId after capturing background tab targetTabId
+    const afterShotActive = JSON.parse(
+      ((await mcpClient.callTool({ name: 'browser_get_tabs', arguments: {} })).content[0] as { text: string }).text,
+    ) as { tabs: Array<{ id: number }> };
+    expect(afterShotActive.tabs[0]?.id).toBe(activePermittedTabId);
 
     // 15. Revoking site permission immediately blocks subsequent requests
     await sidepanelPage.getByRole('button', { name: 'Remove' }).first().click();

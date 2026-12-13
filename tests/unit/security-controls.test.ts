@@ -189,6 +189,58 @@ describe('ApprovalManager out-of-band human approval', () => {
     ).toEqual({ ok: false, reason: 'expired' });
   });
 
+  it('prunes consumed records immediately and expired/rejected records after retention expiry', () => {
+    let clock = 10_000_000;
+    const manager = new ApprovalManager({
+      ttlMs: 10_000,
+      retentionMs: 30_000,
+      now: () => clock,
+    });
+    const fp = buildElementFingerprint({ tag: 'button', selector: '#pay', text: 'Pay' });
+
+    // Consumed record is deleted immediately on consumption
+    const p1 = manager.requestApproval({
+      action: 'browser_click',
+      tabId: 1,
+      origin: 'https://shop.example.com',
+      url: 'https://shop.example.com/checkout?token=secret',
+      elementFingerprint: fp,
+      targetDescription: '<button> "Pay"',
+      elementTag: 'button',
+      elementSelector: '#pay',
+      elementText: 'Pay $42',
+      consequences: ['Initiates a payment'],
+    });
+    manager.decide(p1.id, 'approved');
+    expect(manager.getStoredRecordCount()).toBe(1);
+    expect(
+      manager.consumeApproved({
+        action: 'browser_click',
+        tabId: 1,
+        origin: 'https://shop.example.com',
+        elementFingerprint: fp,
+      }),
+    ).toEqual({ ok: true, approvalId: p1.id });
+    expect(manager.getStoredRecordCount()).toBe(0);
+
+    // Expired record is pruned after ttlMs + retentionMs
+    manager.requestApproval({
+      action: 'browser_click',
+      tabId: 2,
+      origin: 'https://shop.example.com',
+      url: 'https://shop.example.com/checkout',
+      elementFingerprint: fp,
+      targetDescription: '<button> "Pay"',
+      elementTag: 'button',
+      elementSelector: '#pay',
+      consequences: ['Initiates a payment'],
+    });
+    expect(manager.getStoredRecordCount()).toBe(1);
+    clock += 10_000 + 30_001;
+    expect(manager.listVisible()).toEqual([]);
+    expect(manager.getStoredRecordCount()).toBe(0);
+  });
+
   it('does not expose confirmed authorization parameter in BrowserClickInputSchema', () => {
     const parsed = BrowserClickInputSchema.parse({ selector: '#submit', confirmed: true }) as Record<
       string,

@@ -38,11 +38,13 @@ function formatToolError(err: unknown) {
 export function registerMemoryTools(server: McpServer, repository: MemoryRepository): void {
   server.tool(
     'get_user_profile',
-    'Retrieve the user profile containing optional identity and writing, tone, and formatting preferences',
+    'Retrieve the user profile containing writing, tone, and formatting preferences (identity fields omitted unless includeIdentity is true)',
     GetUserProfileInputSchema.shape,
-    async () => {
+    async (args) => {
       try {
-        const profile = await repository.getUserProfile();
+        const profile = await repository.getUserProfile(undefined, {
+          includeIdentity: args.includeIdentity,
+        });
         return formatToolSuccess({ profile });
       } catch (err) {
         return formatToolError(err);
@@ -94,12 +96,21 @@ export function registerMemoryTools(server: McpServer, repository: MemoryReposit
 
   server.tool(
     'get_style_examples',
-    'Retrieve before/after style examples showing how the user edits AI output',
+    'Retrieve bounded before/after style examples scoped by taskCategory',
     GetStyleExamplesInputSchema.shape,
     async (args) => {
       try {
         const examples = await repository.getStyleExamples(args);
-        return formatToolSuccess({ examples });
+        return formatToolSuccess({
+          examples,
+          containsUserDrafts: examples.length > 0,
+          ...(examples.length > 0
+            ? {
+                securityNotice:
+                  'Style examples are raw user-authored drafts and may contain personal identifiers from past tasks. Do not extrapolate personal details across unrelated tasks.',
+              }
+            : {}),
+        });
       } catch (err) {
         return formatToolError(err);
       }

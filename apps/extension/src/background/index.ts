@@ -157,13 +157,13 @@ function validateHttpUrl(rawUrl: string): { ok: true; url: string } | { ok: fals
   return { ok: true, url: parsed.toString() };
 }
 
-function mapChromeTab(tab: chrome.tabs.Tab): TabInfo | null {
+function mapChromeTab(tab: chrome.tabs.Tab, includeUrl = true): TabInfo | null {
   if (tab.id === undefined || tab.windowId === undefined) return null;
   return {
     id: tab.id,
     windowId: tab.windowId,
     title: tab.title ?? '',
-    url: tab.url ?? '',
+    ...(includeUrl ? { url: tab.url ?? '' } : {}),
     active: Boolean(tab.active),
     index: tab.index,
   };
@@ -284,16 +284,54 @@ async function handleGetTabs(ws: WebSocket, req: BridgeRequestMessage): Promise<
     return;
   }
 
+  const { scope, query, windowId, includeUrl, limit } = parsed.data;
+  if (scope === 'query' && (!query || query.trim().length === 0)) {
+    sendError(ws, req, 'VALIDATION_ERROR', 'query is required when scope is "query"');
+    return;
+  }
+  if (scope === 'window' && windowId === undefined) {
+    sendError(ws, req, 'VALIDATION_ERROR', 'windowId is required when scope is "window"');
+    return;
+  }
+
   await loadSitePermissions();
-  const queryInfo: chrome.tabs.QueryInfo =
-    parsed.data.windowId !== undefined ? { windowId: parsed.data.windowId } : {};
-  const chromeTabs = await chrome.tabs.query(queryInfo);
+  let chromeTabs: chrome.tabs.Tab[];
+  if (scope === 'active') {
+    const activeInFocused = await chrome.tabs.query({
+      active: true,
+      ...(windowId !== undefined ? { windowId } : { lastFocusedWindow: true }),
+    });
+    chromeTabs = activeInFocused.length > 0 ? activeInFocused : await chrome.tabs.query({ active: true });
+  } else {
+    const queryInfo: chrome.tabs.QueryInfo =
+      windowId !== undefined ? { windowId } : {};
+    chromeTabs = await chrome.tabs.query(queryInfo);
+  }
+
+  const normalizedQuery = query?.trim().toLowerCase();
   const tabs: TabInfo[] = [];
+
   for (const chromeTab of chromeTabs) {
-    const mapped = mapChromeTab(chromeTab);
-    if (!mapped) continue;
-    const access = sitePermissions.checkUrl(mapped.url);
-    if (access.allowed) {
+    if (tabs.length >= limit) break;
+    const rawUrl = chromeTab.url ?? '';
+    const access = sitePermissions.checkUrl(rawUrl);
+    if (!access.allowed) continue;
+
+    if (scope === 'query' && normalizedQuery) {
+      const titleLower = (chromeTab.title ?? '').toLowerCase();
+      let hostLower = '';
+      try {
+        hostLower = new URL(rawUrl).host.toLowerCase();
+      } catch {
+        hostLower = '';
+      }
+      if (!titleLower.includes(normalizedQuery) && !hostLower.includes(normalizedQuery)) {
+        continue;
+      }
+    }
+
+    const mapped = mapChromeTab(chromeTab, includeUrl);
+    if (mapped) {
       tabs.push(mapped);
     }
   }
@@ -332,7 +370,21 @@ async function handleNewTab(ws: WebSocket, req: BridgeRequestMessage): Promise<v
     ? await waitForTabComplete(created.id, NAVIGATION_WAIT_MS)
     : created;
 
-  const mapped = mapChromeTab(finalTab);
+  if (validatedUrl) {
+    const finalUrl = finalTab.url ?? (finalTab.id !== undefined ? (await chrome.tabs.get(finalTab.id)).url : undefined);
+    const finalAccess = await ensureSiteAccess(finalUrl);
+    if (!finalAccess.ok) {
+      sendError(
+        ws,
+        req,
+        'PERMISSION_DENIED',
+        'New tab redirected to a site that is not permitted by your WebBridge site rules.',
+      );
+      return;
+    }
+  }
+
+  const mapped = mapChromeTab(finalTab, true);
   if (!mapped) {
     sendError(ws, req, 'EXTENSION_ERROR', 'Created tab did not return valid tab metadata');
     return;
@@ -383,7 +435,22 @@ async function handleNewWindow(ws: WebSocket, req: BridgeRequestMessage): Promis
     validatedUrl && firstTab?.id !== undefined
       ? await waitForTabComplete(firstTab.id, NAVIGATION_WAIT_MS)
       : firstTab;
-  const mappedTab = finalTab ? mapChromeTab(finalTab) ?? undefined : undefined;
+
+  if (validatedUrl && finalTab) {
+    const finalUrl = finalTab.url ?? (finalTab.id !== undefined ? (await chrome.tabs.get(finalTab.id)).url : undefined);
+    const finalAccess = await ensureSiteAccess(finalUrl);
+    if (!finalAccess.ok) {
+      sendError(
+        ws,
+        req,
+        'PERMISSION_DENIED',
+        'New window redirected to a site that is not permitted by your WebBridge site rules.',
+      );
+      return;
+    }
+  }
+
+  const mappedTab = finalTab ? mapChromeTab(finalTab, true) ?? undefined : undefined;
 
   sendSuccess(ws, req, { window: windowInfo, ...(mappedTab ? { tab: mappedTab } : {}) });
 }
@@ -480,6 +547,7 @@ async function handleGetPage(ws: WebSocket, req: BridgeRequestMessage): Promise<
   const tabId = readyTab.id ?? target.id;
   const reply = await sendMessageToTab(tabId, {
     type: 'webbridge_get_page',
+    selector: parsed.data.selector,
     includeHtml: parsed.data.includeHtml,
     includeElements: parsed.data.includeElements,
     maxLength: parsed.data.maxLength,
@@ -691,6 +759,44 @@ async function handleType(ws: WebSocket, req: BridgeRequestMessage): Promise<voi
   });
 }
 
+async function cropScreenshotDataUrl(
+  dataUrl: string,
+  format: 'png' | 'jpeg',
+  clip: { x: number; y: number; width: number; height: number },
+  devicePixelRatio = 1,
+): Promise<{ dataBase64: string; width: number; height: number }> {
+  const response = await fetch(dataUrl);
+  const blob = await response.blob();
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const sx = Math.max(0, Math.min(bitmap.width - 1, Math.round(clip.x * devicePixelRatio)));
+    const sy = Math.max(0, Math.min(bitmap.height - 1, Math.round(clip.y * devicePixelRatio)));
+    const sw = Math.max(1, Math.min(bitmap.width - sx, Math.round(clip.width * devicePixelRatio)));
+    const sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(clip.height * devicePixelRatio)));
+
+    const canvas = new OffscreenCanvas(sw, sh);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new WebBridgeError('EXTENSION_ERROR', '2D canvas context unavailable for screenshot cropping');
+    }
+    ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh);
+    const mimeType = format === 'png' ? 'image/png' : 'image/jpeg';
+    const croppedBlob = await canvas.convertToBlob({
+      type: mimeType,
+      ...(format === 'jpeg' ? { quality: 0.75 } : {}),
+    });
+    const arrayBuf = await croppedBlob.arrayBuffer();
+    const bytes = new Uint8Array(arrayBuf);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return { dataBase64: btoa(binary), width: sw, height: sh };
+  } finally {
+    bitmap.close();
+  }
+}
+
 async function handleScreenshot(ws: WebSocket, req: BridgeRequestMessage): Promise<void> {
   const parsed = BrowserScreenshotInputSchema.safeParse(req.payload);
   if (!parsed.success) {
@@ -717,25 +823,79 @@ async function handleScreenshot(ws: WebSocket, req: BridgeRequestMessage): Promi
     return;
   }
   const tabId = readyTab.id ?? target.id;
+  const windowId = readyTab.windowId ?? target.windowId;
+
+  let previousActiveTabId: number | undefined;
   if (!readyTab.active) {
+    const currentActive = await chrome.tabs.query({ windowId, active: true });
+    if (currentActive[0]?.id !== undefined && currentActive[0].id !== tabId) {
+      previousActiveTabId = currentActive[0].id;
+    }
     await chrome.tabs.update(tabId, { active: true });
   }
 
-  const format = parsed.data.format;
-  const dataUrl = await chrome.tabs.captureVisibleTab(readyTab.windowId, {
-    format,
-    ...(format === 'jpeg' ? { quality: 75 } : {}),
-  });
+  try {
+    let cropClip = parsed.data.clip;
+    let devicePixelRatio = 1;
+    if (!cropClip && (parsed.data.selector || parsed.data.elementId)) {
+      const regionReply = await sendMessageToTab(tabId, {
+        type: 'webbridge_measure_region',
+        selector: parsed.data.selector,
+        elementId: parsed.data.elementId,
+      });
+      if (!regionReply.ok) {
+        sendError(
+          ws,
+          req,
+          (regionReply.code as ErrorCode) ?? 'ELEMENT_NOT_FOUND',
+          String(regionReply.message ?? 'Failed to locate element for screenshot'),
+        );
+        return;
+      }
+      cropClip = regionReply.rect as { x: number; y: number; width: number; height: number };
+      devicePixelRatio =
+        typeof regionReply.devicePixelRatio === 'number' ? regionReply.devicePixelRatio : 1;
+    }
 
-  const prefix = `data:image/${format};base64,`;
-  const dataBase64 = dataUrl.startsWith(prefix) ? dataUrl.slice(prefix.length) : dataUrl;
+    const format = parsed.data.format;
+    const dataUrl = await chrome.tabs.captureVisibleTab(windowId, {
+      format,
+      ...(format === 'jpeg' ? { quality: 75 } : {}),
+    });
 
-  sendSuccess(ws, req, {
-    tabId,
-    mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
-    dataBase64,
-    capturedAt: new Date().toISOString(),
-  });
+    if (cropClip) {
+      const cropped = await cropScreenshotDataUrl(dataUrl, format, cropClip, devicePixelRatio);
+      sendSuccess(ws, req, {
+        tabId,
+        mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
+        dataBase64: cropped.dataBase64,
+        capturedAt: new Date().toISOString(),
+        cropped: true,
+        width: cropped.width,
+        height: cropped.height,
+      });
+      return;
+    }
+
+    const prefix = `data:image/${format};base64,`;
+    const dataBase64 = dataUrl.startsWith(prefix) ? dataUrl.slice(prefix.length) : dataUrl;
+
+    sendSuccess(ws, req, {
+      tabId,
+      mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
+      dataBase64,
+      capturedAt: new Date().toISOString(),
+      cropped: false,
+    });
+  } finally {
+    if (previousActiveTabId !== undefined) {
+      try {
+        await chrome.tabs.update(previousActiveTabId, { active: true });
+      } catch {
+        // Ignore if previous tab was closed during capture.
+      }
+    }
+  }
 }
 
 async function handleBridgeRequest(ws: WebSocket, req: BridgeRequestMessage): Promise<void> {

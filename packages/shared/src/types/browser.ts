@@ -31,7 +31,7 @@ export interface TabInfo {
   id: number;
   windowId: number;
   title: string;
-  url: string;
+  url?: string;
   active: boolean;
   index: number;
 }
@@ -69,6 +69,9 @@ export interface ScreenshotResult {
   mimeType: 'image/png' | 'image/jpeg';
   dataBase64: string;
   capturedAt: string;
+  cropped?: boolean;
+  width?: number;
+  height?: number;
 }
 
 export interface ClickResult {

@@ -83,14 +83,19 @@ export interface UpdateMemoryParams {
 }
 
 export interface MemoryRepository {
-  getUserProfile(ownerId?: string): Promise<UserProfile | null>;
+  getUserProfile(ownerId?: string, options?: { includeIdentity?: boolean }): Promise<UserProfile | null>;
   upsertUserProfile(params: UpsertUserProfileParams): Promise<UserProfile>;
   deleteUserProfile(ownerId?: string): Promise<void>;
   createMemory(params: CreateMemoryParams): Promise<MemoryEntry>;
   savePreference(params: SavePreferenceParams): Promise<MemoryEntry>;
   getMemoryById(id: string, ownerId?: string): Promise<MemoryEntry | null>;
   getRelevantContext(params: GetRelevantContextParams): Promise<MemoryEntry[]>;
-  getStyleExamples(params: { ownerId?: string; taskCategory?: string; limit?: number }): Promise<StyleExample[]>;
+  getStyleExamples(params: {
+    ownerId?: string;
+    taskCategory?: string;
+    limit?: number;
+    includeAll?: boolean;
+  }): Promise<StyleExample[]>;
   saveUserFeedback(params: SaveUserFeedbackParams): Promise<{
     example?: StyleExample;
     pendingMemory?: MemoryEntry;
@@ -159,7 +164,10 @@ export class SqliteMemoryRepository implements MemoryRepository {
     return resolved;
   }
 
-  async getUserProfile(ownerId?: string): Promise<UserProfile | null> {
+  async getUserProfile(
+    ownerId?: string,
+    options?: { includeIdentity?: boolean },
+  ): Promise<UserProfile | null> {
     const owner = this.resolveOwnerId(ownerId);
     const row = this.db
       .select()
@@ -169,11 +177,14 @@ export class SqliteMemoryRepository implements MemoryRepository {
       .all()[0];
     if (!row) return null;
 
+    const includeIdentity = options?.includeIdentity === true;
     return {
       id: row.id,
       ownerId: row.ownerId,
-      displayName: row.displayName ?? undefined,
-      professionalBackground: row.professionalBackground ?? undefined,
+      ...(includeIdentity && row.displayName ? { displayName: row.displayName } : {}),
+      ...(includeIdentity && row.professionalBackground
+        ? { professionalBackground: row.professionalBackground }
+        : {}),
       writingStyle: row.writingStyle ?? undefined,
       tone: row.tone ?? undefined,
       formattingPreferences: row.formattingPreferences ?? undefined,
@@ -387,6 +398,16 @@ export class SqliteMemoryRepository implements MemoryRepository {
 
   async getRelevantContext(params: GetRelevantContextParams): Promise<MemoryEntry[]> {
     const owner = this.resolveOwnerId(params.ownerId);
+    const hasTaskScope =
+      Boolean(params.taskCategory?.trim()) ||
+      Boolean(params.categories && params.categories.length > 0) ||
+      Boolean(params.query && params.query.trim().length > 0);
+
+    // MND: require meaningful task scope when retrieving approved context; never dump all memories by default.
+    if (!hasTaskScope && params.approvedOnly !== false) {
+      return [];
+    }
+
     const conditions = [eq(memories.ownerId, owner)];
 
     if (params.approvedOnly !== false) {
@@ -406,6 +427,11 @@ export class SqliteMemoryRepository implements MemoryRepository {
         baseCategories.push('professional_background');
       }
       effectiveCategories = baseCategories;
+    } else if (!params.includeIdentity) {
+      effectiveCategories = effectiveCategories.filter((c) => c !== 'professional_background');
+      if (effectiveCategories.length === 0) {
+        return [];
+      }
     }
 
     conditions.push(inArray(memories.category, effectiveCategories));
@@ -429,19 +455,29 @@ export class SqliteMemoryRepository implements MemoryRepository {
     ownerId?: string;
     taskCategory?: string;
     limit?: number;
+    includeAll?: boolean;
   }): Promise<StyleExample[]> {
     const owner = this.resolveOwnerId(params.ownerId);
-    const conditions = [eq(examples.ownerId, owner)];
-    if (params.taskCategory) {
-      conditions.push(eq(examples.taskCategory, params.taskCategory));
+    const taskCategory = params.taskCategory?.trim();
+    if (!taskCategory && !params.includeAll) {
+      return [];
     }
+
+    const conditions = [eq(examples.ownerId, owner)];
+    if (taskCategory) {
+      conditions.push(eq(examples.taskCategory, taskCategory));
+    }
+
+    const effectiveLimit = params.includeAll
+      ? (params.limit ?? 20)
+      : Math.min(params.limit ?? 3, 5);
 
     const rows = this.db
       .select()
       .from(examples)
       .where(and(...conditions))
       .orderBy(desc(examples.createdAt))
-      .limit(params.limit ?? 5)
+      .limit(effectiveLimit)
       .all();
 
     return rows.map((row) => ({
@@ -696,7 +732,7 @@ export class SqliteMemoryRepository implements MemoryRepository {
 
   async getMemoryOverview(ownerId?: string): Promise<MemoryOverview> {
     const owner = this.resolveOwnerId(ownerId);
-    const profile = await this.getUserProfile(owner);
+    const profile = await this.getUserProfile(owner, { includeIdentity: true });
     const approvedMemories = this.db
       .select()
       .from(memories)
@@ -715,7 +751,7 @@ export class SqliteMemoryRepository implements MemoryRepository {
       .all()
       .map(mapMemoryRow);
 
-    const savedExamples = await this.getStyleExamples({ ownerId: owner, limit: 20 });
+    const savedExamples = await this.getStyleExamples({ ownerId: owner, limit: 20, includeAll: true });
 
     return {
       profile,

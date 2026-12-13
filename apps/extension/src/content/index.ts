@@ -37,17 +37,57 @@ function getAccessibleLabel(el: Element): string | undefined {
   return undefined;
 }
 
-function extractSemanticElements(): SemanticElement[] {
-  const candidates = document.querySelectorAll(
-    'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"]',
-  );
+function isElementVisible(el: Element): boolean {
+  if (el instanceof HTMLInputElement && el.type.toLowerCase() === 'hidden') {
+    return false;
+  }
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    return false;
+  }
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden') {
+    return false;
+  }
+  if (style.opacity !== '' && Number.parseFloat(style.opacity) === 0) {
+    return false;
+  }
+  return true;
+}
+
+function sanitizeHtmlSubtree(root: Element): string {
+  const clone = root.cloneNode(true) as Element;
+  const blockedSelectors = 'script, style, noscript, input[type="hidden"], [hidden], [aria-hidden="true"]';
+  for (const node of clone.querySelectorAll(blockedSelectors)) {
+    node.remove();
+  }
+  const allNodes = [clone, ...Array.from(clone.querySelectorAll('*'))];
+  for (const node of allNodes) {
+    if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement) {
+      node.removeAttribute('value');
+    }
+    for (const attr of Array.from(node.attributes)) {
+      if (attr.name.toLowerCase().startsWith('on')) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  }
+  return clone.outerHTML;
+}
+
+function extractSemanticElements(root: ParentNode = document): SemanticElement[] {
+  const interactiveSelector =
+    'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"]';
+  const candidates: Element[] = [];
+  if (root instanceof Element && root.matches(interactiveSelector)) {
+    candidates.push(root);
+  }
+  candidates.push(...Array.from(root.querySelectorAll(interactiveSelector)));
 
   const elements: SemanticElement[] = [];
   for (const el of candidates) {
     if (elements.length >= 100) break;
-    if (el instanceof HTMLInputElement && el.type.toLowerCase() === 'hidden') continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) continue;
+    if (!isElementVisible(el)) continue;
 
     const elementId = ensureWebBridgeId(el);
     const tag = el.tagName.toLowerCase();
@@ -154,12 +194,38 @@ function handleContentMessage(
 
   if (message?.type === 'webbridge_get_page') {
     const maxLength = typeof message.maxLength === 'number' ? message.maxLength : 50_000;
-    const rawText = document.body?.innerText ?? '';
+    const scopeSelector = typeof message.selector === 'string' ? message.selector : undefined;
+
+    let scopeRoot: Element | null = document.body;
+    if (scopeSelector) {
+      try {
+        scopeRoot = document.querySelector(scopeSelector);
+      } catch {
+        sendResponse(
+          contentError('VALIDATION_ERROR', `Invalid CSS selector "${scopeSelector}"`),
+        );
+        return true;
+      }
+      if (!scopeRoot) {
+        sendResponse(
+          contentError('ELEMENT_NOT_FOUND', `No element found matching selector "${scopeSelector}"`),
+        );
+        return true;
+      }
+    }
+
+    const rawText =
+      scopeRoot instanceof HTMLElement
+        ? scopeRoot.innerText
+        : (scopeRoot?.textContent ?? '');
     const text = rawText.slice(0, maxLength);
     const html = message.includeHtml
-      ? (document.documentElement?.outerHTML ?? '').slice(0, maxLength)
+      ? sanitizeHtmlSubtree(scopeRoot ?? document.documentElement).slice(0, maxLength)
       : undefined;
-    const elements = message.includeElements !== false ? extractSemanticElements() : undefined;
+    const elements =
+      message.includeElements !== false
+        ? extractSemanticElements(scopeSelector ? scopeRoot : document)
+        : undefined;
 
     sendResponse({
       ok: true,
@@ -169,6 +235,38 @@ function handleContentMessage(
       ...(html !== undefined ? { html } : {}),
       ...(elements !== undefined ? { elements } : {}),
       extractedAt: new Date().toISOString(),
+    });
+    return true;
+  }
+
+  if (message?.type === 'webbridge_measure_region') {
+    const { element, resolvedSelector } = resolveElement({
+      elementId: typeof message.elementId === 'string' ? message.elementId : undefined,
+      selector: typeof message.selector === 'string' ? message.selector : undefined,
+    });
+    if (!element || !(element instanceof HTMLElement)) {
+      sendResponse(
+        contentError('ELEMENT_NOT_FOUND', `No element found for "${resolvedSelector}"`),
+      );
+      return true;
+    }
+    element.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      sendResponse(
+        contentError('VALIDATION_ERROR', `Target element "${resolvedSelector}" has zero visible size`),
+      );
+      return true;
+    }
+    sendResponse({
+      ok: true,
+      rect: {
+        x: Math.max(0, rect.left),
+        y: Math.max(0, rect.top),
+        width: rect.width,
+        height: rect.height,
+      },
+      devicePixelRatio: window.devicePixelRatio || 1,
     });
     return true;
   }

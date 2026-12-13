@@ -56,8 +56,12 @@ describe('SQLite MemoryRepository integration', () => {
 
     const loaded = await repo.getUserProfile();
     expect(loaded).not.toBeNull();
-    expect(loaded?.displayName).toBe('Alex');
+    expect(loaded?.displayName).toBeUndefined();
+    expect(loaded?.writingStyle).toBe('Direct and concise');
     expect(loaded?.generalPreferences).toEqual({ oxfordComma: true });
+
+    const loadedWithIdentity = await repo.getUserProfile(undefined, { includeIdentity: true });
+    expect(loadedWithIdentity?.displayName).toBe('Alex');
   });
 
   it('saves style examples and stages pending memories from feedback', async () => {
@@ -80,8 +84,9 @@ describe('SQLite MemoryRepository integration', () => {
     expect(examples).toHaveLength(1);
     expect(examples[0]?.revisedContent).toContain('distributed TypeScript');
 
-    // Pending memories are excluded from approvedOnly retrieval by default.
+    // Unscoped retrieval returns empty by default (MND); scoped retrieval returns matching approved items
     expect(await repo.getRelevantContext({})).toHaveLength(0);
+    expect(await repo.getRelevantContext({ taskCategory: 'tone_formatting' })).toHaveLength(0);
   });
 
   it('creates, approves, retrieves, and deletes memories with proper event audit trail', async () => {
@@ -152,8 +157,8 @@ describe('SQLite MemoryRepository integration', () => {
       writingStyle: 'Narrative',
     });
 
-    const profileA = await repo.getUserProfile('user-a');
-    const profileB = await repo.getUserProfile('user-b');
+    const profileA = await repo.getUserProfile('user-a', { includeIdentity: true });
+    const profileB = await repo.getUserProfile('user-b', { includeIdentity: true });
     expect(profileA?.displayName).toBe('Alice');
     expect(profileB?.displayName).toBe('Bob');
 
@@ -165,7 +170,7 @@ describe('SQLite MemoryRepository integration', () => {
     });
     expect(forgedB.id).toBe('user-b');
     expect(forgedB.ownerId).toBe('user-b');
-    expect((await repo.getUserProfile('user-a'))?.displayName).toBe('Alice');
+    expect((await repo.getUserProfile('user-a', { includeIdentity: true }))?.displayName).toBe('Alice');
 
     const memA = await repo.savePreference({
       ownerId: 'user-a',
@@ -189,8 +194,8 @@ describe('SQLite MemoryRepository integration', () => {
     const ctxA = await repo.getRelevantContext({ ownerId: 'user-a', approvedOnly: false });
     expect(ctxA.map((m) => m.id)).toEqual([memA.id]);
     expect(await repo.getMemoryById(pendingB.id, 'user-a')).toBeNull();
-    expect(await repo.getStyleExamples({ ownerId: 'user-a' })).toHaveLength(0);
-    expect(await repo.getStyleExamples({ ownerId: 'user-b' })).toHaveLength(1);
+    expect(await repo.getStyleExamples({ ownerId: 'user-a', taskCategory: 'email' })).toHaveLength(0);
+    expect(await repo.getStyleExamples({ ownerId: 'user-b', taskCategory: 'email' })).toHaveLength(1);
 
     // Cross-user modification and deletion are blocked
     await expect(
@@ -250,8 +255,27 @@ describe('SQLite MemoryRepository integration', () => {
     expect(oldConcise?.approvalStatus).toBe('rejected');
 
     // Rejected memories are never returned in active retrieval
-    const active = await repo.getRelevantContext({});
+    const active = await repo.getRelevantContext({ categories: ['writing_preference'] });
     expect(active.map((m) => m.id)).toEqual([detailed.id]);
+
+    // Unscoped getRelevantContext and getStyleExamples return empty (MND)
+    expect(await repo.getRelevantContext({})).toHaveLength(0);
+    expect(await repo.getStyleExamples({})).toHaveLength(0);
+
+    // professional_background is excluded unless includeIdentity: true
+    await repo.savePreference({
+      category: 'professional_background',
+      content: 'Worked at Acme Corp.',
+    });
+    expect(
+      await repo.getRelevantContext({ categories: ['professional_background'] }),
+    ).toHaveLength(0);
+    expect(
+      await repo.getRelevantContext({
+        categories: ['professional_background'],
+        includeIdentity: true,
+      }),
+    ).toHaveLength(1);
 
     // Profile field clearing and deletion
     await repo.upsertUserProfile({
@@ -310,11 +334,11 @@ describe('SQLite MemoryRepository integration', () => {
     handles.push(handle);
     const repo = new SqliteMemoryRepository(handle.db);
 
-    const profile = await repo.getUserProfile();
+    const profile = await repo.getUserProfile(undefined, { includeIdentity: true });
     expect(profile?.displayName).toBe('Legacy User');
     expect(profile?.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
 
-    const memoriesList = await repo.getRelevantContext({});
+    const memoriesList = await repo.getRelevantContext({ categories: ['writing_preference'] });
     expect(memoriesList).toHaveLength(2);
     const explicitRow = memoriesList.find((m) => m.id === 'm1');
     const correctionRow = memoriesList.find((m) => m.id === 'm2');

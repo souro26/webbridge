@@ -150,6 +150,9 @@ export function registerBrowserTools(server: McpServer, controller: BrowserContr
             tabId: result.tabId,
             mimeType: result.mimeType,
             capturedAt: result.capturedAt,
+            ...(result.cropped !== undefined ? { cropped: result.cropped } : {}),
+            ...(result.width !== undefined ? { width: result.width } : {}),
+            ...(result.height !== undefined ? { height: result.height } : {}),
           }),
         };
         return {

@@ -27,6 +27,7 @@ export type ConsumeApprovalResult =
   | { ok: false; reason: 'not_found' | 'rejected' | 'expired' };
 
 export const DEFAULT_APPROVAL_TTL_MS = 60_000;
+export const DEFAULT_APPROVAL_RETENTION_MS = 60_000;
 
 export function buildElementFingerprint(parts: {
   tag: string;
@@ -56,23 +57,36 @@ function isSameBinding(record: StoredApproval, binding: ApprovalBinding): boolea
 export class ApprovalManager {
   private readonly records = new Map<string, StoredApproval>();
   private readonly ttlMs: number;
+  private readonly retentionMs: number;
   private readonly now: () => number;
   private readonly createId: () => string;
 
   constructor(options?: {
     ttlMs?: number;
+    retentionMs?: number;
     now?: () => number;
     createId?: () => string;
   }) {
     this.ttlMs = options?.ttlMs ?? DEFAULT_APPROVAL_TTL_MS;
+    this.retentionMs = options?.retentionMs ?? DEFAULT_APPROVAL_RETENTION_MS;
     this.now = options?.now ?? (() => Date.now());
     this.createId = options?.createId ?? (() => crypto.randomUUID());
   }
 
+  getStoredRecordCount(): number {
+    return this.records.size;
+  }
+
   private sweepExpired(currentMs = this.now()): void {
-    for (const record of this.records.values()) {
+    for (const [id, record] of this.records.entries()) {
       if ((record.status === 'pending' || record.status === 'approved') && currentMs > record.expiresAtMs) {
         record.status = 'expired';
+      }
+      if (
+        (record.status === 'expired' || record.status === 'rejected') &&
+        currentMs > record.expiresAtMs + this.retentionMs
+      ) {
+        this.records.delete(id);
       }
     }
   }
@@ -172,7 +186,8 @@ export class ApprovalManager {
     }
 
     if (latestMatch.status === 'approved') {
-      latestMatch.status = 'consumed';
+      // MND: immediately delete consumed record so sensitive URL and element text are not retained.
+      this.records.delete(latestMatch.id);
       return { ok: true, approvalId: latestMatch.id };
     }
 

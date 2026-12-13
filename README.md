@@ -42,6 +42,12 @@ pnpm test:e2e
 
 ## Security Controls
 
+### Minimum Necessary Disclosure (MND)
+- **Scoped Tab Discovery (`browser_get_tabs`)**: Defaults to `scope: "active"` (returns only the active permitted tab without URLs). Explicit `scope: "query"`, `"window"`, or `"all"` must be requested; `includeUrl: true` is opt-in.
+- **Scoped Page Extraction (`browser_get_page`)**: Supports `selector` to extract only the target subtree, excludes CSS-invisible elements (`display: none`, `visibility: hidden`, `opacity: 0`), and when `includeHtml: true`, clones and strips `<script>`, `<style>`, `<noscript>`, `input[type="hidden"]`, `[hidden]`, `[aria-hidden="true"]`, and `value` attributes.
+- **Minimized Screenshots (`browser_screenshot`)**: Supports `selector`, `elementId`, or `clip` to crop images locally inside the extension via `OffscreenCanvas` before WebSocket/MCP transmission. Note: Chrome MV3 `captureVisibleTab` requires temporary activation of a background tab, after which WebBridge restores the previously active tab (including on failure).
+- **Scoped Memory & Identity**: `get_user_profile` omits `displayName` and `professionalBackground` unless `includeIdentity: true`; `get_relevant_context` requires a task scope (`taskCategory`, `categories`, or `query`); `get_style_examples` requires `taskCategory` and is bounded. `ApprovalManager` deletes consumed records immediately and prunes expired/rejected records after retention expiry.
+
 ### Website & Tab Access Permissions
 - **Deny by default**: Unconfigured websites are denied (`PERMISSION_DENIED`) until explicitly allowed in the WebBridge Popup or Sidepanel.
 - **Restricted URLs**: `chrome://`, `chrome-extension://`, `file://`, `about:`, `devtools://`, and `javascript:` URLs are always blocked.
