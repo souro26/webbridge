@@ -12,6 +12,7 @@ import {
 import {
   SaveUserFeedbackInputSchema,
   UpdateMemoryInputSchema,
+  UpdateStyleExampleInputSchema,
   UpsertUserProfileInputSchema,
   WebBridgeError,
 } from '@webbridge/shared';
@@ -258,6 +259,13 @@ export async function startWebBridgeServer(
         }
         await memoryRepository.deleteMemory(id);
         return { deleted: true, id };
+      }
+      case 'example_update': {
+        const parsed = UpdateStyleExampleInputSchema.safeParse(payload);
+        if (!parsed.success) {
+          throw new WebBridgeError('VALIDATION_ERROR', 'Invalid style example update payload');
+        }
+        return { example: await memoryRepository.updateStyleExample(parsed.data) };
       }
       case 'example_delete': {
         const id = typeof payload.id === 'string' ? payload.id : '';

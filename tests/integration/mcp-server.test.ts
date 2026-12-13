@@ -156,6 +156,15 @@ describe('Live MCP Server over stdio', () => {
     ) as { examples: unknown[] };
     expect(unscopedExamples.examples).toEqual([]);
 
+    // MND: unapproved style examples from save_user_feedback cannot be retrieved via MCP (even with approvedOnly: false)
+    const pendingExamples = JSON.parse(
+      ((await client.callTool({
+        name: 'get_style_examples',
+        arguments: { taskCategory: 'email', approvedOnly: false },
+      })).content[0] as { text: string }).text,
+    ) as { examples: unknown[] };
+    expect(pendingExamples.examples).toEqual([]);
+
     // Browser tool without extension connected returns structured TRANSPORT_DISCONNECTED
     const browserRes = await client.callTool({
       name: 'browser_get_tabs',

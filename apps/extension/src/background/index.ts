@@ -309,10 +309,11 @@ async function handleGetTabs(ws: WebSocket, req: BridgeRequestMessage): Promise<
   }
 
   const normalizedQuery = query?.trim().toLowerCase();
+  const effectiveLimit = scope === 'active' ? 1 : limit;
   const tabs: TabInfo[] = [];
 
   for (const chromeTab of chromeTabs) {
-    if (tabs.length >= limit) break;
+    if (tabs.length >= effectiveLimit) break;
     const rawUrl = chromeTab.url ?? '';
     const access = sitePermissions.checkUrl(rawUrl);
     if (!access.allowed) continue;
@@ -837,7 +838,12 @@ async function handleScreenshot(ws: WebSocket, req: BridgeRequestMessage): Promi
   try {
     let cropClip = parsed.data.clip;
     let devicePixelRatio = 1;
-    if (!cropClip && (parsed.data.selector || parsed.data.elementId)) {
+    if (cropClip) {
+      const dprReply = await sendMessageToTab(tabId, { type: 'webbridge_get_dpr' });
+      if (dprReply.ok && typeof dprReply.devicePixelRatio === 'number') {
+        devicePixelRatio = dprReply.devicePixelRatio;
+      }
+    } else if (parsed.data.selector || parsed.data.elementId) {
       const regionReply = await sendMessageToTab(tabId, {
         type: 'webbridge_measure_region',
         selector: parsed.data.selector,

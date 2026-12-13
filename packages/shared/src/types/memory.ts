@@ -51,6 +51,7 @@ export interface StyleExample {
   taskCategory: string;
   originalContent: string;
   revisedContent: string;
+  approvalStatus: ApprovalStatus;
   createdAt: string;
 }
 

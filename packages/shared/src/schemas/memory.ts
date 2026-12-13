@@ -54,6 +54,7 @@ export const StyleExampleSchema = z.object({
   taskCategory: z.string(),
   originalContent: z.string(),
   revisedContent: z.string(),
+  approvalStatus: ApprovalStatusSchema,
   createdAt: z.string().datetime(),
 });
 
@@ -95,6 +96,7 @@ export const GetRelevantContextOutputSchema = z.object({
 
 export const GetStyleExamplesInputSchema = z.object({
   taskCategory: z.string().min(1).optional().describe('Task category filter (e.g. cover_letter, email); required for scoped retrieval'),
+  approvedOnly: z.boolean().optional().default(true).describe('Only return user-approved style examples'),
   limit: z.number().int().positive().max(5).optional().default(3),
 });
 
@@ -143,4 +145,9 @@ export const DeleteMemoryInputSchema = z.object({
 
 export const DeleteStyleExampleInputSchema = z.object({
   id: z.string().min(1).describe('ID of the style example to delete'),
+});
+
+export const UpdateStyleExampleInputSchema = z.object({
+  id: z.string().min(1).describe('ID of the style example to update'),
+  approvalStatus: ApprovalStatusSchema,
 });

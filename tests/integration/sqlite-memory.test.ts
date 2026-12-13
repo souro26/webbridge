@@ -78,8 +78,13 @@ describe('SQLite MemoryRepository integration', () => {
     });
 
     expect(result.example?.taskCategory).toBe('cover_letter');
+    expect(result.example?.approvalStatus).toBe('pending');
     expect(result.pendingMemory?.approvalStatus).toBe('pending');
 
+    // Pending style examples are excluded until approved
+    expect(await repo.getStyleExamples({ taskCategory: 'cover_letter' })).toHaveLength(0);
+
+    await repo.updateStyleExample({ id: result.example!.id, approvalStatus: 'approved' });
     const examples = await repo.getStyleExamples({ taskCategory: 'cover_letter' });
     expect(examples).toHaveLength(1);
     expect(examples[0]?.revisedContent).toContain('distributed TypeScript');
@@ -194,8 +199,10 @@ describe('SQLite MemoryRepository integration', () => {
     const ctxA = await repo.getRelevantContext({ ownerId: 'user-a', approvedOnly: false });
     expect(ctxA.map((m) => m.id)).toEqual([memA.id]);
     expect(await repo.getMemoryById(pendingB.id, 'user-a')).toBeNull();
-    expect(await repo.getStyleExamples({ ownerId: 'user-a', taskCategory: 'email' })).toHaveLength(0);
-    expect(await repo.getStyleExamples({ ownerId: 'user-b', taskCategory: 'email' })).toHaveLength(1);
+    expect(await repo.getStyleExamples({ ownerId: 'user-a', taskCategory: 'email', includeAll: true })).toHaveLength(0);
+    expect(await repo.getStyleExamples({ ownerId: 'user-b', taskCategory: 'email', includeAll: true })).toHaveLength(1);
+    // Pending example is not returned by default unless approved
+    expect(await repo.getStyleExamples({ ownerId: 'user-b', taskCategory: 'email' })).toHaveLength(0);
 
     // Cross-user modification and deletion are blocked
     await expect(

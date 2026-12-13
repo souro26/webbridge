@@ -125,6 +125,18 @@ export function App() {
     }
   };
 
+  const handleUpdateExampleStatus = async (
+    id: string,
+    approvalStatus: 'approved' | 'rejected',
+  ) => {
+    try {
+      await sendMemoryRequest('example_update', { id, approvalStatus });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update example');
+    }
+  };
+
   const handleDeleteExample = async (id: string) => {
     try {
       await sendMemoryRequest('example_delete', { id });
@@ -397,11 +409,29 @@ export function App() {
                     key={ex.id}
                     style={{ border: '1px solid #eee', borderRadius: 6, padding: 8, marginBottom: 6 }}
                   >
-                    <div style={{ fontSize: 11, color: '#666' }}>{ex.taskCategory}</div>
+                    <div style={{ fontSize: 11, color: '#666' }}>
+                      {ex.taskCategory} · {ex.approvalStatus}
+                    </div>
                     <div style={{ fontSize: 12, marginTop: 4 }}>
                       <strong>Revised:</strong> {ex.revisedContent}
                     </div>
-                    <div style={{ marginTop: 6 }}>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                      {ex.approvalStatus !== 'approved' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleUpdateExampleStatus(ex.id, 'approved')}
+                        >
+                          Approve Example
+                        </button>
+                      )}
+                      {ex.approvalStatus !== 'rejected' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleUpdateExampleStatus(ex.id, 'rejected')}
+                        >
+                          Reject Example
+                        </button>
+                      )}
                       <button type="button" onClick={() => void handleDeleteExample(ex.id)}>
                         Delete Example
                       </button>

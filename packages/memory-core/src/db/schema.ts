@@ -31,6 +31,7 @@ export const examples = sqliteTable('examples', {
   taskCategory: text('task_category').notNull(),
   originalContent: text('original_content').notNull(),
   revisedContent: text('revised_content').notNull(),
+  approvalStatus: text('approval_status').notNull().default('pending'),
   createdAt: text('created_at').notNull(),
 });
 

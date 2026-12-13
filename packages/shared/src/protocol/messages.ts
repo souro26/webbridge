@@ -93,6 +93,7 @@ export const ClientMemoryActionSchema = z.enum([
   'memory_save_feedback',
   'memory_update',
   'memory_delete',
+  'example_update',
   'example_delete',
   'profile_upsert',
   'profile_delete',

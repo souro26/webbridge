@@ -93,6 +93,7 @@ export interface MemoryRepository {
   getStyleExamples(params: {
     ownerId?: string;
     taskCategory?: string;
+    approvedOnly?: boolean;
     limit?: number;
     includeAll?: boolean;
   }): Promise<StyleExample[]>;
@@ -102,6 +103,11 @@ export interface MemoryRepository {
   }>;
   updateMemory(params: UpdateMemoryParams): Promise<MemoryEntry>;
   deleteMemory(id: string, ownerId?: string): Promise<void>;
+  updateStyleExample(params: {
+    id: string;
+    approvalStatus: ApprovalStatus;
+    ownerId?: string;
+  }): Promise<StyleExample>;
   deleteStyleExample(id: string, ownerId?: string): Promise<void>;
   listMemoryEvents(params?: { ownerId?: string; memoryId?: string; limit?: number }): Promise<MemoryEvent[]>;
   getMemoryOverview(ownerId?: string): Promise<MemoryOverview>;
@@ -454,6 +460,7 @@ export class SqliteMemoryRepository implements MemoryRepository {
   async getStyleExamples(params: {
     ownerId?: string;
     taskCategory?: string;
+    approvedOnly?: boolean;
     limit?: number;
     includeAll?: boolean;
   }): Promise<StyleExample[]> {
@@ -466,6 +473,9 @@ export class SqliteMemoryRepository implements MemoryRepository {
     const conditions = [eq(examples.ownerId, owner)];
     if (taskCategory) {
       conditions.push(eq(examples.taskCategory, taskCategory));
+    }
+    if (!params.includeAll && params.approvedOnly !== false) {
+      conditions.push(eq(examples.approvalStatus, 'approved'));
     }
 
     const effectiveLimit = params.includeAll
@@ -486,6 +496,7 @@ export class SqliteMemoryRepository implements MemoryRepository {
       taskCategory: row.taskCategory,
       originalContent: row.originalContent,
       revisedContent: row.revisedContent,
+      approvalStatus: row.approvalStatus as ApprovalStatus,
       createdAt: row.createdAt,
     }));
   }
@@ -527,6 +538,7 @@ export class SqliteMemoryRepository implements MemoryRepository {
       taskCategory: params.taskCategory,
       originalContent: originalTrimmed,
       revisedContent: revisedTrimmed,
+      approvalStatus: 'pending',
       createdAt: now,
     };
 
@@ -683,6 +695,39 @@ export class SqliteMemoryRepository implements MemoryRepository {
         })
         .run();
     });
+  }
+
+  async updateStyleExample(params: {
+    id: string;
+    approvalStatus: ApprovalStatus;
+    ownerId?: string;
+  }): Promise<StyleExample> {
+    const owner = this.resolveOwnerId(params.ownerId);
+    const existing = this.db
+      .select()
+      .from(examples)
+      .where(and(eq(examples.id, params.id), eq(examples.ownerId, owner)))
+      .limit(1)
+      .all()[0];
+    if (!existing) {
+      throw new WebBridgeError('NOT_FOUND', `Style example ${params.id} not found`);
+    }
+
+    this.db
+      .update(examples)
+      .set({ approvalStatus: params.approvalStatus })
+      .where(and(eq(examples.id, params.id), eq(examples.ownerId, owner)))
+      .run();
+
+    return {
+      id: existing.id,
+      ownerId: existing.ownerId,
+      taskCategory: existing.taskCategory,
+      originalContent: existing.originalContent,
+      revisedContent: existing.revisedContent,
+      approvalStatus: params.approvalStatus,
+      createdAt: existing.createdAt,
+    };
   }
 
   async deleteStyleExample(id: string, ownerId?: string): Promise<void> {

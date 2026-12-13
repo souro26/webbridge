@@ -137,6 +137,11 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
             <style>.x { color: red; }</style>
             <div hidden>Hidden attribute text</div>
             <div aria-hidden="true">Aria hidden text</div>
+            <div style="display: none">CSS hidden secret</div>
+            <textarea>Secret textarea text</textarea>
+            <template><p>Template secret</p></template>
+            <!-- secret comment -->
+            <span data-secret="tok_abc">Visible span</span>
             <button id="visible-scoped-btn" type="button">Scoped Action</button>
             <button id="vis-hidden-btn" type="button" style="visibility: hidden">Invisible Vis</button>
             <button id="disp-none-btn" type="button" style="display: none">Invisible Disp</button>
@@ -298,6 +303,12 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     expect(scopedPayload.html).not.toContain('<style');
     expect(scopedPayload.html).not.toContain('Hidden attribute text');
     expect(scopedPayload.html).not.toContain('Aria hidden text');
+    expect(scopedPayload.html).not.toContain('CSS hidden secret');
+    expect(scopedPayload.html).not.toContain('Secret textarea text');
+    expect(scopedPayload.html).not.toContain('Template secret');
+    expect(scopedPayload.html).not.toContain('secret comment');
+    expect(scopedPayload.html).not.toContain('tok_abc');
+    expect(scopedPayload.html).not.toContain('data-secret');
     expect(scopedPayload.html).not.toContain('Do not disclose this unrelated text');
 
     // 9. Sensitive fields blocked (password, OTP, CVV, hidden), ordinary field succeeds
@@ -566,6 +577,9 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     expect(fullShotRes.isError).toBeFalsy();
     const fullImg = fullShotRes.content.find((b) => b.type === 'image') as { data: string };
 
+    // Respect Chrome's MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND quota
+    await new Promise((r) => setTimeout(r, 600));
+
     const regionShotRes = await mcpClient.callTool({
       name: 'browser_screenshot',
       arguments: { tabId: targetTabId, format: 'png', selector: '#pizza-submit' },
@@ -579,15 +593,31 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     expect(regionMeta.cropped).toBe(true);
     expect(regionMeta.width).toBeGreaterThan(0);
     expect(regionMeta.height).toBeGreaterThan(0);
-    expect(Buffer.from(regionImg.data, 'base64').byteLength).toBeLessThan(
+    const regionImgBuf = Buffer.from(regionImg.data, 'base64');
+    expect(regionImgBuf.byteLength).toBeLessThan(
       Buffer.from(fullImg.data, 'base64').byteLength,
     );
+    // Decode PNG IHDR chunk (bytes 16..24) to verify actual pixel dimensions match metadata
+    expect(regionImgBuf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(true);
+    expect(regionImgBuf.readUInt32BE(16)).toBe(regionMeta.width);
+    expect(regionImgBuf.readUInt32BE(20)).toBe(regionMeta.height);
 
     // Active tab must be restored to activePermittedTabId after capturing background tab targetTabId
     const afterShotActive = JSON.parse(
       ((await mcpClient.callTool({ name: 'browser_get_tabs', arguments: {} })).content[0] as { text: string }).text,
     ) as { tabs: Array<{ id: number }> };
     expect(afterShotActive.tabs[0]?.id).toBe(activePermittedTabId);
+
+    // Active tab must ALSO be restored when screenshot fails on a background tab
+    const failedShotRes = await mcpClient.callTool({
+      name: 'browser_screenshot',
+      arguments: { tabId: targetTabId, selector: '#nonexistent-element' },
+    });
+    expect(failedShotRes.isError).toBe(true);
+    const afterFailActive = JSON.parse(
+      ((await mcpClient.callTool({ name: 'browser_get_tabs', arguments: {} })).content[0] as { text: string }).text,
+    ) as { tabs: Array<{ id: number }> };
+    expect(afterFailActive.tabs[0]?.id).toBe(activePermittedTabId);
 
     // 15. Revoking site permission immediately blocks subsequent requests
     await sidepanelPage.getByRole('button', { name: 'Remove' }).first().click();
@@ -615,6 +645,20 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     await expect(
       sidepanelPage.getByText('Avoid generic motivational or filler language; lead with concrete specifics.'),
     ).toBeVisible();
+
+    // Unapproved style example is not disclosed via get_style_examples until user approves it
+    const beforeExRes = JSON.parse(
+      ((await mcpClient.callTool({ name: 'get_style_examples', arguments: { taskCategory: 'cover_letter' } })).content[0] as { text: string }).text,
+    ) as { examples: unknown[] };
+    expect(beforeExRes.examples).toHaveLength(0);
+
+    await sidepanelPage.getByRole('button', { name: 'Approve Example' }).first().click();
+    const afterExRes = JSON.parse(
+      ((await mcpClient.callTool({ name: 'get_style_examples', arguments: { taskCategory: 'cover_letter' } })).content[0] as { text: string }).text,
+    ) as { examples: Array<{ approvalStatus: string }> };
+    expect(afterExRes.examples).toHaveLength(1);
+    expect(afterExRes.examples[0]?.approvalStatus).toBe('approved');
+
     await sidepanelPage.getByRole('button', { name: 'Approve' }).first().click();
     await expect(sidepanelPage.getByText('No pending preferences.')).toBeVisible();
 

@@ -96,11 +96,16 @@ export function registerMemoryTools(server: McpServer, repository: MemoryReposit
 
   server.tool(
     'get_style_examples',
-    'Retrieve bounded before/after style examples scoped by taskCategory',
+    'Retrieve bounded, user-approved before/after style examples scoped by taskCategory',
     GetStyleExamplesInputSchema.shape,
     async (args) => {
       try {
-        const examples = await repository.getStyleExamples(args);
+        // MND: MCP clients can never retrieve unapproved style examples.
+        const examples = await repository.getStyleExamples({
+          taskCategory: args.taskCategory,
+          limit: args.limit,
+          approvedOnly: true,
+        });
         return formatToolSuccess({
           examples,
           containsUserDrafts: examples.length > 0,

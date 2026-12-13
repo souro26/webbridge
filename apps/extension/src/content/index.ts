@@ -55,23 +55,77 @@ function isElementVisible(el: Element): boolean {
   return true;
 }
 
-function sanitizeHtmlSubtree(root: Element): string {
-  const clone = root.cloneNode(true) as Element;
-  const blockedSelectors = 'script, style, noscript, input[type="hidden"], [hidden], [aria-hidden="true"]';
-  for (const node of clone.querySelectorAll(blockedSelectors)) {
-    node.remove();
+const HTML_BLOCKED_SELECTOR =
+  'script, style, noscript, template, iframe, input[type="hidden"], [hidden], [aria-hidden="true"]';
+
+function isCssHiddenElement(el: Element): boolean {
+  if (el.matches(HTML_BLOCKED_SELECTOR)) return true;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden') return true;
+  if (style.opacity !== '' && Number.parseFloat(style.opacity) === 0) return true;
+  return false;
+}
+
+function pruneInvisibleClonedNodes(liveNode: Element, clonedNode: Element): void {
+  const liveChildren = Array.from(liveNode.children);
+  const clonedChildren = Array.from(clonedNode.children);
+  for (let i = liveChildren.length - 1; i >= 0; i -= 1) {
+    const liveChild = liveChildren[i];
+    const clonedChild = clonedChildren[i];
+    if (!liveChild || !clonedChild) continue;
+    if (isCssHiddenElement(liveChild)) {
+      clonedChild.remove();
+    } else {
+      pruneInvisibleClonedNodes(liveChild, clonedChild);
+    }
   }
+}
+
+function sanitizeHtmlSubtree(root: Element): string {
+  if (isCssHiddenElement(root)) {
+    return '';
+  }
+
+  const clone = root.cloneNode(true) as Element;
+  pruneInvisibleClonedNodes(root, clone);
+
+  // Strip all HTML comments
+  const commentWalker = document.createTreeWalker(clone, NodeFilter.SHOW_COMMENT);
+  const comments: Node[] = [];
+  let current = commentWalker.nextNode();
+  while (current) {
+    comments.push(current);
+    current = commentWalker.nextNode();
+  }
+  for (const comment of comments) {
+    comment.parentNode?.removeChild(comment);
+  }
+
   const allNodes = [clone, ...Array.from(clone.querySelectorAll('*'))];
   for (const node of allNodes) {
-    if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement) {
+    if (node instanceof HTMLInputElement || node instanceof HTMLSelectElement) {
       node.removeAttribute('value');
     }
+    if (node instanceof HTMLTextAreaElement) {
+      node.removeAttribute('value');
+      node.textContent = '';
+    }
+    if (node instanceof HTMLOptionElement) {
+      node.removeAttribute('selected');
+    }
+
     for (const attr of Array.from(node.attributes)) {
-      if (attr.name.toLowerCase().startsWith('on')) {
+      const nameLower = attr.name.toLowerCase();
+      if (nameLower.startsWith('on') || nameLower.startsWith('data-')) {
+        node.removeAttribute(attr.name);
+        continue;
+      }
+      if ((nameLower === 'href' || nameLower === 'src') && /^\s*(javascript|data):/i.test(attr.value)) {
         node.removeAttribute(attr.name);
       }
     }
   }
+
   return clone.outerHTML;
 }
 
@@ -239,6 +293,14 @@ function handleContentMessage(
     return true;
   }
 
+  if (message?.type === 'webbridge_get_dpr') {
+    sendResponse({
+      ok: true,
+      devicePixelRatio: window.devicePixelRatio || 1,
+    });
+    return true;
+  }
+
   if (message?.type === 'webbridge_measure_region') {
     const { element, resolvedSelector } = resolveElement({
       elementId: typeof message.elementId === 'string' ? message.elementId : undefined,
@@ -252,7 +314,13 @@ function handleContentMessage(
     }
     element.scrollIntoView({ block: 'center', behavior: 'instant' });
     const rect = element.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
+    const x = Math.max(0, rect.left);
+    const y = Math.max(0, rect.top);
+    const right = Math.min(window.innerWidth, rect.right);
+    const bottom = Math.min(window.innerHeight, rect.bottom);
+    const width = Math.max(0, right - x);
+    const height = Math.max(0, bottom - y);
+    if (width <= 0 || height <= 0) {
       sendResponse(
         contentError('VALIDATION_ERROR', `Target element "${resolvedSelector}" has zero visible size`),
       );
@@ -260,12 +328,7 @@ function handleContentMessage(
     }
     sendResponse({
       ok: true,
-      rect: {
-        x: Math.max(0, rect.left),
-        y: Math.max(0, rect.top),
-        width: rect.width,
-        height: rect.height,
-      },
+      rect: { x, y, width, height },
       devicePixelRatio: window.devicePixelRatio || 1,
     });
     return true;
