@@ -46,6 +46,11 @@ export interface GatewayServerHandle {
   stop(): Promise<void>;
 }
 
+const MCP_ALLOWED_METHODS = ['GET', 'POST', 'DELETE', 'OPTIONS'] as const;
+const MCP_CORS_ALLOWED_HEADERS =
+  'Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID';
+const MCP_CORS_EXPOSED_HEADERS = 'Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate';
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -570,9 +575,10 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
 
       // 8. Streamable HTTP MCP Endpoint (/mcp)
       if (pathname === '/mcp') {
+        // 8a. Origin security validation (separate from CORS)
         const rawOrigin = req.headers.origin;
+        let normalizedOrigin: string | null = null;
         if (typeof rawOrigin === 'string') {
-          let normalizedOrigin: string;
           try {
             normalizedOrigin = new URL(rawOrigin.trim()).origin;
           } catch {
@@ -600,6 +606,40 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
             });
             return;
           }
+        }
+
+        // 8b. Restrictive CORS for explicitly configured origins (non-credentialed, no wildcard)
+        const isCorsAllowedOrigin =
+          normalizedOrigin !== null && config.allowedOrigins.includes(normalizedOrigin);
+        if (isCorsAllowedOrigin && normalizedOrigin) {
+          res.setHeader('Access-Control-Allow-Origin', normalizedOrigin);
+          res.setHeader('Vary', 'Origin');
+          res.setHeader('Access-Control-Expose-Headers', MCP_CORS_EXPOSED_HEADERS);
+        }
+
+        // 8c. OPTIONS preflight handling for /mcp
+        if (method === 'OPTIONS') {
+          const requestedMethod = req.headers['access-control-request-method'];
+          if (
+            typeof requestedMethod === 'string' &&
+            !(MCP_ALLOWED_METHODS as readonly string[]).includes(
+              requestedMethod.trim().toUpperCase(),
+            )
+          ) {
+            writeJson(res, 405, {
+              error: 'method_not_allowed',
+              message: 'Requested CORS method is not allowed on /mcp',
+            });
+            return;
+          }
+          if (isCorsAllowedOrigin) {
+            res.setHeader('Access-Control-Allow-Methods', MCP_ALLOWED_METHODS.join(', '));
+            res.setHeader('Access-Control-Allow-Headers', MCP_CORS_ALLOWED_HEADERS);
+            res.setHeader('Access-Control-Max-Age', '600');
+          }
+          res.writeHead(204, { 'Cache-Control': 'no-store' });
+          res.end();
+          return;
         }
 
         const remoteIp = req.socket.remoteAddress ?? 'unknown';

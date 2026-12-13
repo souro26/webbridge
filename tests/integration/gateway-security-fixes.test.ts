@@ -483,5 +483,76 @@ describe('Gateway security review regression tests', () => {
       }),
     });
     expect(nonBrowserRes.status).toBe(503);
+    expect(nonBrowserRes.headers.get('access-control-allow-origin')).toBeNull();
+  });
+
+  it('4. supports restrictive CORS and OPTIONS preflight on /mcp for configured Inspector origins without wildcards or credentials', async () => {
+    const inspectorOrigin = 'http://localhost:6274';
+    const { gateway, gatewayUrl } = await createAlignedGateway({
+      WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS: `${inspectorOrigin},https://claude.ai`,
+    });
+    cleanups.push(() => gateway.stop());
+
+    // 1. Valid OPTIONS preflight for configured Inspector origin
+    const preflightOk = await fetch(`${gatewayUrl}/mcp`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: inspectorOrigin,
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id',
+      },
+    });
+    expect(preflightOk.status).toBe(204);
+    expect(preflightOk.headers.get('access-control-allow-origin')).toBe(inspectorOrigin);
+    expect(preflightOk.headers.get('access-control-allow-origin')).not.toBe('*');
+    expect(preflightOk.headers.get('vary')).toContain('Origin');
+    expect(preflightOk.headers.get('access-control-allow-methods')).toBe('GET, POST, DELETE, OPTIONS');
+    const allowHeaders = preflightOk.headers.get('access-control-allow-headers') ?? '';
+    expect(allowHeaders).toContain('Authorization');
+    expect(allowHeaders).toContain('Content-Type');
+    expect(allowHeaders).toContain('Accept');
+    expect(allowHeaders).toContain('Mcp-Session-Id');
+    expect(allowHeaders).toContain('MCP-Protocol-Version');
+    const exposeHeaders = preflightOk.headers.get('access-control-expose-headers') ?? '';
+    expect(exposeHeaders).toContain('Mcp-Session-Id');
+    expect(exposeHeaders).toContain('MCP-Protocol-Version');
+    expect(preflightOk.headers.get('access-control-allow-credentials')).toBeNull();
+
+    // 2. Rejected OPTIONS preflight for untrusted origin
+    const preflightBad = await fetch(`${gatewayUrl}/mcp`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://evil.example',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    expect(preflightBad.status).toBe(403);
+    expect(preflightBad.headers.get('access-control-allow-origin')).toBeNull();
+
+    // 3. Disallowed preflight method -> 405
+    const preflightBadMethod = await fetch(`${gatewayUrl}/mcp`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: inspectorOrigin,
+        'Access-Control-Request-Method': 'PUT',
+      },
+    });
+    expect(preflightBadMethod.status).toBe(405);
+
+    // 4. Actual POST /mcp from allowed Inspector origin includes restrictive CORS headers even on 401
+    const unauthCors = await fetch(`${gatewayUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Origin: inspectorOrigin,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    expect(unauthCors.status).toBe(401);
+    expect(unauthCors.headers.get('access-control-allow-origin')).toBe(inspectorOrigin);
+    expect(unauthCors.headers.get('access-control-allow-origin')).not.toBe('*');
+    expect(unauthCors.headers.get('access-control-allow-credentials')).toBeNull();
+    expect(unauthCors.headers.get('access-control-expose-headers')).toContain('Mcp-Session-Id');
+    expect(unauthCors.headers.get('access-control-expose-headers')).toContain('MCP-Protocol-Version');
   });
 });
