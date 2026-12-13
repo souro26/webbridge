@@ -5,6 +5,7 @@ import { DEFAULT_TUNNEL_MAX_FRAME_BYTES } from '@webbridge/shared';
 
 export interface GatewayConfig {
   instanceId: string;
+  isProduction: boolean;
   host: string;
   port: number;
   publicBaseUrl: string;
@@ -46,6 +47,30 @@ function parsePort(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
+export function normalizeOrigin(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('*')) {
+    throw new Error(`CONFIGURATION_ERROR: Invalid or wildcard origin "${raw}"`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`CONFIGURATION_ERROR: Malformed origin "${raw}"`);
+  }
+  if (
+    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+    parsed.pathname !== '/' ||
+    parsed.search !== '' ||
+    parsed.hash !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== ''
+  ) {
+    throw new Error(`CONFIGURATION_ERROR: Origin must be scheme://host[:port] without path or credentials: "${raw}"`);
+  }
+  return parsed.origin;
+}
+
 export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const host = env.WEBBRIDGE_GATEWAY_HOST?.trim() || '127.0.0.1';
   const port = parsePort(env.WEBBRIDGE_GATEWAY_PORT, 8787);
@@ -76,10 +101,18 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
   const allowedOrigins = (env.WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS ?? '')
     .split(',')
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map(normalizeOrigin);
+
+  if (isProd && allowedOrigins.length === 0) {
+    throw new Error(
+      'CONFIGURATION_ERROR: WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS must be explicitly configured in production',
+    );
+  }
 
   return {
     instanceId: env.WEBBRIDGE_GATEWAY_INSTANCE_ID?.trim() || `gw-${randomBytes(6).toString('hex')}`,
+    isProduction: isProd,
     host,
     port,
     publicBaseUrl,

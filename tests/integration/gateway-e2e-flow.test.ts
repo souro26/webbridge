@@ -91,14 +91,24 @@ async function pairAndAuthorizeUser(
   expect(startRes.status).toBe(201);
   const startJson = (await startRes.json()) as { pairingCode: string };
 
-  // 2. Approve pairing as authenticated user
+  // 2. Approve pairing as authenticated user (with CSRF token + cookie from GET /pair)
+  const pairGetRes = await fetch(
+    `${gatewayUrl}/pair?code=${encodeURIComponent(startJson.pairingCode)}`,
+    { headers: { 'x-webbridge-dev-user': userId } },
+  );
+  expect(pairGetRes.status).toBe(200);
+  const pairHtml = await pairGetRes.text();
+  const pairCsrf = /name="csrf_token" value="([^"]+)"/.exec(pairHtml)?.[1] ?? '';
+  const pairCookie = (pairGetRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+
   const approveRes = await fetch(`${gatewayUrl}/api/pairing/approve`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'x-webbridge-dev-user': userId,
+      Cookie: pairCookie,
     },
-    body: JSON.stringify({ pairingCode: startJson.pairingCode }),
+    body: JSON.stringify({ pairingCode: startJson.pairingCode, csrf_token: pairCsrf }),
   });
   expect(approveRes.status).toBe(200);
 

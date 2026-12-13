@@ -3,8 +3,14 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { WebBridgeError } from '@webbridge/shared';
 import { WebSocketServer } from 'ws';
+import {
+  buildCsrfCookieHeader,
+  issueSignedCsrfToken,
+  validateSameOriginRequest,
+  verifySignedCsrfToken,
+} from './auth/csrf.js';
 import { LocalDevIdentityProvider, type IdentityProvider } from './auth/identityProvider.js';
-import { OAuthError, OAuthService } from './auth/oauthService.js';
+import { hasRequiredScope, OAuthError, OAuthService } from './auth/oauthService.js';
 import type { GatewayConfig } from './config.js';
 import { createGatewayLogger, type GatewayLogger } from './logger.js';
 import { SlidingWindowRateLimiter, type RateLimiter } from './middleware/rateLimiter.js';
@@ -200,6 +206,9 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
   });
   sessionRouterRef = sessionRouter;
 
+  const isSecureCookie = config.isProduction || config.publicBaseUrl.startsWith('https://');
+  const gatewayOrigin = new URL(config.publicBaseUrl).origin;
+
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: config.maxFrameBytes,
@@ -323,7 +332,14 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
     <button type="submit" name="decision" value="deny">Deny</button>
   </form>
 </body></html>`,
-          { 'Set-Cookie': `wb_oauth_csrf=${encodeURIComponent(csrfToken)}; HttpOnly; SameSite=Lax; Path=/oauth/authorize` },
+          {
+            'Set-Cookie': buildCsrfCookieHeader({
+              name: 'wb_oauth_csrf',
+              value: csrfToken,
+              path: '/oauth/authorize',
+              isSecure: isSecureCookie,
+            }),
+          },
         );
         return;
       }
@@ -455,7 +471,16 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
       }
 
       if (method === 'GET' && pathname === '/pair') {
+        const user = await identityProvider.authenticateRequest(req);
+        if (!user) {
+          writeJson(res, 401, { error: 'unauthorized', message: 'User authentication required' });
+          return;
+        }
         const code = url.searchParams.get('code') ?? '';
+        const csrfToken = issueSignedCsrfToken({
+          secret: config.tokenSigningSecret,
+          userId: user.userId,
+        });
         writeHtml(
           res,
           200,
@@ -463,11 +488,21 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
 <html><head><title>Pair WebBridge Device</title></head>
 <body>
   <h1>Approve Device Pairing</h1>
+  <p>Signed in as <strong>${escapeHtml(user.userId)}</strong></p>
   <form method="POST" action="/api/pairing/approve">
+    <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />
     <label>Pairing Code: <input type="text" name="pairingCode" value="${escapeHtml(code)}" required /></label><br/>
     <button type="submit">Approve Device</button>
   </form>
 </body></html>`,
+          {
+            'Set-Cookie': buildCsrfCookieHeader({
+              name: 'wb_pairing_csrf',
+              value: csrfToken,
+              path: '/api/pairing/approve',
+              isSecure: isSecureCookie,
+            }),
+          },
         );
         return;
       }
@@ -478,7 +513,23 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
           writeJson(res, 401, { error: 'unauthorized', message: 'User authentication required' });
           return;
         }
+        if (!validateSameOriginRequest(req, gatewayOrigin)) {
+          writeJson(res, 403, { error: 'forbidden_origin', message: 'Cross-origin pairing approval rejected' });
+          return;
+        }
         const fields = await readFormOrJsonBody(req, config.maxHttpBodyBytes);
+        const cookies = parseCookies(req);
+        if (
+          !verifySignedCsrfToken({
+            formToken: fields.csrf_token,
+            cookieToken: cookies.wb_pairing_csrf,
+            secret: config.tokenSigningSecret,
+            userId: user.userId,
+          })
+        ) {
+          writeJson(res, 403, { error: 'invalid_csrf', message: 'Missing, invalid, or expired CSRF token' });
+          return;
+        }
         const device = await pairingService.approvePairing(fields.pairingCode ?? '', user.userId);
         writeJson(res, 200, { paired: true, device });
         return;
@@ -501,6 +552,10 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
           writeJson(res, 401, { error: 'unauthorized', message: 'User authentication required' });
           return;
         }
+        if (!validateSameOriginRequest(req, gatewayOrigin)) {
+          writeJson(res, 403, { error: 'forbidden_origin', message: 'Cross-origin device revocation rejected' });
+          return;
+        }
         const deviceId = decodeURIComponent(
           pathname.slice('/api/devices/'.length, -'/revoke'.length),
         );
@@ -515,10 +570,34 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
 
       // 8. Streamable HTTP MCP Endpoint (/mcp)
       if (pathname === '/mcp') {
-        if (config.allowedOrigins.length > 0) {
-          const origin = req.headers.origin;
-          if (origin && !config.allowedOrigins.includes(origin)) {
+        const rawOrigin = req.headers.origin;
+        if (typeof rawOrigin === 'string') {
+          let normalizedOrigin: string;
+          try {
+            normalizedOrigin = new URL(rawOrigin.trim()).origin;
+          } catch {
+            writeJson(res, 403, { error: 'forbidden_origin', message: 'Malformed Origin header' });
+            return;
+          }
+          if (normalizedOrigin === 'null') {
+            writeJson(res, 403, { error: 'forbidden_origin', message: 'Opaque Origin not allowed' });
+            return;
+          }
+          const isAllowedOrigin =
+            config.allowedOrigins.length > 0
+              ? config.allowedOrigins.includes(normalizedOrigin)
+              : normalizedOrigin === gatewayOrigin;
+          if (!isAllowedOrigin) {
             writeJson(res, 403, { error: 'forbidden_origin', message: 'Origin not allowed' });
+            return;
+          }
+        } else {
+          const secFetchSite = req.headers['sec-fetch-site'];
+          if (typeof secFetchSite === 'string' && secFetchSite.trim().toLowerCase() === 'cross-site') {
+            writeJson(res, 403, {
+              error: 'forbidden_origin',
+              message: 'Cross-site browser request missing allowed Origin header',
+            });
             return;
           }
         }
@@ -560,6 +639,22 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
             { error: 'invalid_token', error_description: message },
             {
               'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${config.publicBaseUrl}/.well-known/oauth-protected-resource"`,
+            },
+          );
+          return;
+        }
+
+        if (!hasRequiredScope(auth.scope, 'mcp:tools')) {
+          writeJson(
+            res,
+            403,
+            {
+              error: 'insufficient_scope',
+              error_description: 'Access token lacks required scope: mcp:tools',
+              scope: 'mcp:tools',
+            },
+            {
+              'WWW-Authenticate': `Bearer error="insufficient_scope", scope="mcp:tools", resource_metadata="${config.publicBaseUrl}/.well-known/oauth-protected-resource"`,
             },
           );
           return;

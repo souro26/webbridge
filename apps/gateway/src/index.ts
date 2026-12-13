@@ -5,6 +5,7 @@ import { createGatewayServer } from './server.js';
 export * from './config.js';
 export * from './logger.js';
 export * from './server.js';
+export * from './auth/csrf.js';
 export * from './auth/identityProvider.js';
 export * from './auth/oauthService.js';
 export * from './middleware/rateLimiter.js';

@@ -50,10 +50,21 @@ async function setupPairedToken(
   });
   const { pairingCode } = (await startRes.json()) as { pairingCode: string };
 
+  const pairGet = await fetch(`${gatewayUrl}/pair?code=${encodeURIComponent(pairingCode)}`, {
+    headers: { 'x-webbridge-dev-user': userId },
+  });
+  const pairHtml = await pairGet.text();
+  const pairCsrf = /name="csrf_token" value="([^"]+)"/.exec(pairHtml)?.[1] ?? '';
+  const pairCookie = (pairGet.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+
   await fetch(`${gatewayUrl}/api/pairing/approve`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-webbridge-dev-user': userId },
-    body: JSON.stringify({ pairingCode }),
+    headers: {
+      'Content-Type': 'application/json',
+      'x-webbridge-dev-user': userId,
+      Cookie: pairCookie,
+    },
+    body: JSON.stringify({ pairingCode, csrf_token: pairCsrf }),
   });
 
   const regRes = await fetch(`${gatewayUrl}/oauth/register`, {

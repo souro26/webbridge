@@ -3,6 +3,12 @@ import type { ControlPlaneStore, OAuthClientRecord } from '../store/controlPlane
 
 export const SUPPORTED_SCOPES = ['mcp:tools', 'mcp:devices'] as const;
 
+export function hasRequiredScope(grantedScope: string, requiredScope: string): boolean {
+  if (!grantedScope || typeof grantedScope !== 'string') return false;
+  const scopes = grantedScope.trim().split(/\s+/).filter(Boolean);
+  return scopes.includes(requiredScope);
+}
+
 export class OAuthError extends Error {
   constructor(
     public readonly errorCode:
@@ -562,6 +568,14 @@ export class OAuthService {
       typeof claims.exp !== 'number'
     ) {
       throw new OAuthError('invalid_token', 'Missing required token claims', 401);
+    }
+
+    const scopes = claims.scope.trim().split(/\s+/).filter(Boolean);
+    if (
+      scopes.length === 0 ||
+      !scopes.every((s) => (SUPPORTED_SCOPES as readonly string[]).includes(s))
+    ) {
+      throw new OAuthError('invalid_token', 'Invalid or unsupported token scope', 401);
     }
 
     if (claims.iss !== this.options.publicBaseUrl || claims.aud !== this.mcpResourceUrl) {
