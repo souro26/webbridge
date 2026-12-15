@@ -58,6 +58,7 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
   private wss: WebSocketServer | null = null;
   private activeSocket: WebSocket | null = null;
   private authenticated = false;
+  private connectionGeneration = 0;
   private readonly authTimeoutMs: number;
   private readonly pendingAuth = new Map<WebSocket, NodeJS.Timeout>();
   private readonly pending = new Map<string, PendingRequest>();
@@ -180,8 +181,16 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
     };
 
     return new Promise<BridgeResponseMessage>((resolve, reject) => {
+      const generation = this.connectionGeneration;
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
+        this.options.logger.warn('Bridge request timed out', {
+          action,
+          browserCommandId: requestId,
+          correlationId,
+          connectionGeneration: generation,
+          timeoutMs,
+        });
         reject(
           new WebBridgeError('TIMEOUT', `Bridge request ${action} timed out after ${timeoutMs}ms`, {
             correlationId,
@@ -195,6 +204,12 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
         if (err) {
           clearTimeout(timer);
           this.pending.delete(requestId);
+          this.options.logger.warn('Failed to send bridge request', {
+            action,
+            browserCommandId: requestId,
+            correlationId,
+            connectionGeneration: generation,
+          });
           reject(
             new WebBridgeError('TRANSPORT_ERROR', 'Failed to send bridge request', {
               correlationId,
@@ -309,6 +324,7 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
         socketAuthenticated = true;
         this.activeSocket = socket;
         this.authenticated = true;
+        const generation = ++this.connectionGeneration;
 
         socket.send(
           JSON.stringify({
@@ -322,6 +338,7 @@ export class LocalhostWebSocketTransport implements BrowserTransport {
 
         this.options.logger.info('Extension WebSocket authenticated', {
           clientVersion: msg.clientVersion,
+          connectionGeneration: generation,
         });
 
         if (previousSocket && previousSocket !== socket) {

@@ -53,6 +53,21 @@ async function saveSitePermissions(config: SitePermissionConfig): Promise<void> 
   await chrome.storage.local.set({ [SITE_PERMISSIONS_STORAGE_KEY]: config });
 }
 
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName !== 'local' || !changes[SITE_PERMISSIONS_STORAGE_KEY]) return;
+  const raw = changes[SITE_PERMISSIONS_STORAGE_KEY].newValue as Partial<SitePermissionConfig> | undefined;
+  if (raw && Array.isArray(raw.rules)) {
+    sitePermissions.setConfig({
+      defaultPolicy:
+        raw.defaultPolicy === 'prompt_or_block' ? 'prompt_or_block' : 'allow_explicit_only',
+      rules: raw.rules,
+    });
+    sitePermissionsLoaded = true;
+  } else {
+    sitePermissionsLoaded = false;
+  }
+});
+
 function broadcastApprovalsChanged(): void {
   const approvals = approvalManager.listVisible();
   const pendingCount = approvals.filter((a) => a.status === 'pending').length;
@@ -200,12 +215,17 @@ async function resolveTargetTab(tabId?: number): Promise<chrome.tabs.Tab | null>
   return active[0] ?? null;
 }
 
-function waitForTabComplete(tabId: number, timeoutMs: number): Promise<chrome.tabs.Tab> {
+function waitForTabComplete(
+  tabId: number,
+  timeoutMs: number,
+  checkInitial = true,
+): Promise<chrome.tabs.Tab> {
   return new Promise((resolve, reject) => {
     let settled = false;
 
     const cleanup = () => {
       chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved?.removeListener(onRemoved);
       clearTimeout(timer);
     };
 
@@ -221,6 +241,14 @@ function waitForTabComplete(tabId: number, timeoutMs: number): Promise<chrome.ta
       }
     };
 
+    const onRemoved = (removedTabId: number) => {
+      if (removedTabId === tabId && !settled) {
+        settled = true;
+        cleanup();
+        reject(new WebBridgeError('TAB_NOT_FOUND', 'Target browser tab was closed'));
+      }
+    };
+
     const timer = setTimeout(async () => {
       if (settled) return;
       settled = true;
@@ -233,6 +261,26 @@ function waitForTabComplete(tabId: number, timeoutMs: number): Promise<chrome.ta
     }, timeoutMs);
 
     chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved?.addListener(onRemoved);
+
+    if (checkInitial) {
+      void chrome.tabs
+        .get(tabId)
+        .then((current) => {
+          if (!settled && current.status === 'complete') {
+            settled = true;
+            cleanup();
+            resolve(current);
+          }
+        })
+        .catch((err) => {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(err);
+          }
+        });
+    }
   });
 }
 
@@ -312,9 +360,9 @@ async function handleGetTabs(ws: WebSocket, req: BridgeRequestMessage): Promise<
 
   for (const chromeTab of chromeTabs) {
     if (tabs.length >= effectiveLimit) break;
-    const rawUrl = chromeTab.url ?? '';
-    const access = sitePermissions.checkUrl(rawUrl);
-    if (!access.allowed) continue;
+    const rawUrl = chromeTab.url || chromeTab.pendingUrl || '';
+    const access = await ensureSiteAccess(rawUrl);
+    if (!access.ok) continue;
 
     if (scope === 'query' && normalizedQuery) {
       const titleLower = (chromeTab.title ?? '').toLowerCase();
@@ -492,7 +540,7 @@ async function handleNavigate(ws: WebSocket, req: BridgeRequestMessage): Promise
   }
 
   try {
-    const waitPromise = waitForTabComplete(target.id, NAVIGATION_WAIT_MS);
+    const waitPromise = waitForTabComplete(target.id, NAVIGATION_WAIT_MS, false);
     await chrome.tabs.update(target.id, { url: urlCheck.url });
     const completedTab = await waitPromise;
     const finalUrl = completedTab.url ?? (await chrome.tabs.get(target.id)).url;

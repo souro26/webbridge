@@ -295,6 +295,13 @@ export class McpSessionRouter {
         if (!entry || entry.correlationId !== correlationId) return;
         session.inFlightRequests.delete(message.id);
         session.inFlightCorrelationIds.delete(correlationId);
+        this.options.logger.warn('MCP request timed out awaiting Companion response', {
+          sessionId: session.sessionId,
+          deviceId: session.deviceId,
+          mcpRequestId: message.id,
+          correlationId,
+          timeoutMs: this.options.requestTimeoutMs,
+        });
         void this.sendJsonRpcError(
           session,
           message.id,
