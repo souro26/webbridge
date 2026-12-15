@@ -21,22 +21,27 @@ async function main(): Promise<void> {
   const config = loadGatewayConfig();
   const gateway = createGatewayServer({ config, logger });
 
-  const info = await gateway.start();
-  logger.info('WebBridge Remote MCP Gateway listening', {
-    url: info.url,
-    publicBaseUrl: config.publicBaseUrl,
-    instanceId: config.instanceId,
-    allowLocalDevAuth: config.allowLocalDevAuth,
-  });
-
-  const shutdown = async () => {
+  const shutdown = async (exitCode = 0) => {
     logger.info('Shutting down WebBridge Remote MCP Gateway');
-    await gateway.stop();
-    process.exit(0);
+    await gateway.stop().catch(() => {});
+    process.exitCode = exitCode;
   };
 
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown(0));
+  process.on('SIGTERM', () => void shutdown(0));
+
+  try {
+    const info = await gateway.start();
+    logger.info('WebBridge Remote MCP Gateway listening', {
+      url: info.url,
+      publicBaseUrl: config.publicBaseUrl,
+      instanceId: config.instanceId,
+      allowLocalDevAuth: config.allowLocalDevAuth,
+    });
+  } catch (err) {
+    await gateway.stop().catch(() => {});
+    throw err;
+  }
 }
 
 const isEntryPoint =
@@ -48,6 +53,6 @@ if (isEntryPoint && !process.env.VITEST) {
     process.stderr.write(
       `Gateway startup failed: ${err instanceof Error ? err.message : String(err)}\n`,
     );
-    process.exit(1);
+    process.exitCode = 1;
   });
 }

@@ -977,9 +977,16 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
     sessionRouter,
     async start() {
       await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
+        // Keep the event loop alive while async socket binding completes on Node 24+.
+        const keepAlive = setInterval(() => {}, 60_000);
+        const onError = (err: Error) => {
+          clearInterval(keepAlive);
+          reject(err);
+        };
+        server.once('error', onError);
         server.listen(config.port, config.host, () => {
-          server.removeListener('error', reject);
+          clearInterval(keepAlive);
+          server.removeListener('error', onError);
           resolve();
         });
       });
