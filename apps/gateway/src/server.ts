@@ -10,6 +10,7 @@ import {
   verifySignedCsrfToken,
 } from './auth/csrf.js';
 import { LocalDevIdentityProvider, type IdentityProvider } from './auth/identityProvider.js';
+import { OidcAuthError, OidcIdentityProvider } from './auth/oidcIdentityProvider.js';
 import { hasRequiredScope, OAuthError, OAuthService } from './auth/oauthService.js';
 import type { GatewayConfig } from './config.js';
 import { createGatewayLogger, type GatewayLogger } from './logger.js';
@@ -165,7 +166,20 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
   const registry = deps.registry ?? new LocalTunnelConnectionRegistry();
   const broker = deps.broker ?? new LocalInProcessBroker();
   const identityProvider =
-    deps.identityProvider ?? new LocalDevIdentityProvider(config.allowLocalDevAuth);
+    deps.identityProvider ??
+    (config.oidc
+      ? new OidcIdentityProvider({
+          issuerUrl: config.oidc.issuerUrl,
+          clientId: config.oidc.clientId,
+          clientSecret: config.oidc.clientSecret,
+          callbackUrl: `${config.publicBaseUrl}/auth/callback`,
+          scopes: config.oidc.scopes,
+          sessionTtlSec: config.oidc.sessionTtlSec,
+          isProduction: config.isProduction,
+          store,
+          logger,
+        })
+      : new LocalDevIdentityProvider(config.allowLocalDevAuth));
   const rateLimiter =
     deps.rateLimiter ??
     new SlidingWindowRateLimiter(config.rateLimitMaxRequests, config.rateLimitWindowMs);
@@ -308,6 +322,88 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
         return;
       }
 
+      // 1b. Production OIDC Login, Callback & Logout
+      if (method === 'GET' && pathname === '/auth/login') {
+        if (!(identityProvider instanceof OidcIdentityProvider)) {
+          writeJson(res, 404, { error: 'not_found', message: 'OIDC login is not enabled' });
+          return;
+        }
+        const { authorizationUrl, txCookieValue } = await identityProvider.startLogin(
+          url.searchParams.get('return_to') ?? undefined,
+        );
+        res.writeHead(302, {
+          Location: authorizationUrl,
+          'Set-Cookie': buildCsrfCookieHeader({
+            name: 'wb_oidc_tx',
+            value: txCookieValue,
+            path: '/auth/callback',
+            isSecure: isSecureCookie,
+            maxAgeSec: 300,
+          }),
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/auth/callback') {
+        if (!(identityProvider instanceof OidcIdentityProvider)) {
+          writeJson(res, 404, { error: 'not_found', message: 'OIDC callback is not enabled' });
+          return;
+        }
+        const cookies = parseCookies(req);
+        const result = await identityProvider.handleCallback({
+          code: url.searchParams.get('code') ?? undefined,
+          state: url.searchParams.get('state') ?? undefined,
+          txCookie: cookies.wb_oidc_tx,
+        });
+        res.writeHead(302, {
+          Location: result.returnTo,
+          'Set-Cookie': [
+            buildCsrfCookieHeader({
+              name: 'wb_session',
+              value: result.sessionToken,
+              path: '/',
+              isSecure: isSecureCookie,
+              maxAgeSec: config.oidc?.sessionTtlSec ?? 86_400,
+            }),
+            buildCsrfCookieHeader({
+              name: 'wb_oidc_tx',
+              value: '',
+              path: '/auth/callback',
+              isSecure: isSecureCookie,
+              maxAgeSec: 0,
+            }),
+          ],
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/auth/logout') {
+        if (!validateSameOriginRequest(req, gatewayOrigin)) {
+          writeJson(res, 403, { error: 'forbidden_origin', message: 'Cross-origin logout rejected' });
+          return;
+        }
+        if (identityProvider instanceof OidcIdentityProvider) {
+          await identityProvider.logout(req);
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': buildCsrfCookieHeader({
+            name: 'wb_session',
+            value: '',
+            path: '/',
+            isSecure: isSecureCookie,
+            maxAgeSec: 0,
+          }),
+        });
+        res.end(JSON.stringify({ loggedOut: true }));
+        return;
+      }
+
       // 2. OAuth 2.1 Dynamic Client Registration
       if (method === 'POST' && pathname === '/oauth/register') {
         if (!checkRateLimit(oauthRegisterLimiter, `register:ip:${remoteIp}`, res, 'OAuth registration rate limit exceeded')) {
@@ -343,6 +439,15 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
         });
 
         const user = await identityProvider.authenticateRequest(req);
+        if (!user && identityProvider instanceof OidcIdentityProvider) {
+          const returnTo = `${pathname}${url.search}`;
+          res.writeHead(302, {
+            Location: `/auth/login?return_to=${encodeURIComponent(returnTo)}`,
+            'Cache-Control': 'no-store',
+          });
+          res.end();
+          return;
+        }
         const devices = user
           ? (await pairingService.listDevices(user.userId)).filter((d) => d.revokedAt === null)
           : [];
@@ -582,6 +687,15 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
       if (method === 'GET' && pathname === '/pair') {
         const user = await identityProvider.authenticateRequest(req);
         if (!user) {
+          if (identityProvider instanceof OidcIdentityProvider) {
+            const returnTo = `${pathname}${url.search}`;
+            res.writeHead(302, {
+              Location: `/auth/login?return_to=${encodeURIComponent(returnTo)}`,
+              'Cache-Control': 'no-store',
+            });
+            res.end();
+            return;
+          }
           writeJson(res, 401, { error: 'unauthorized', message: 'User authentication required' });
           return;
         }
@@ -825,6 +939,13 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
         writeJson(res, err.statusCode, {
           error: err.errorCode,
           error_description: err.message,
+        });
+        return;
+      }
+      if (err instanceof OidcAuthError) {
+        writeJson(res, err.statusCode, {
+          error: err.code,
+          message: err.message,
         });
         return;
       }

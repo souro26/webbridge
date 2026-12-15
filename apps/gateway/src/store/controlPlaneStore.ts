@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -59,6 +60,34 @@ export interface OAuthRefreshTokenRecord {
   revokedAt: string | null;
 }
 
+export interface OidcLoginTransactionRecord {
+  state: string;
+  txSecretHash: string;
+  nonce: string;
+  codeVerifier: string;
+  returnTo: string;
+  expiresAt: string;
+  consumedAt: string | null;
+}
+
+export interface GatewaySessionRecord {
+  sessionHash: string;
+  userId: string;
+  issuer: string;
+  subject: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+}
+
+export interface ExternalIdentityRecord {
+  issuer: string;
+  subject: string;
+  userId: string;
+  createdAt: string;
+  lastLoginAt: string;
+}
+
 /**
  * Persistent control-plane metadata store.
  * PRIVACY INVARIANT: Must ONLY store user/device identity references, public keys,
@@ -94,6 +123,24 @@ export interface ControlPlaneStore {
   revokeAccessToken(jti: string, expiresAt: string): Promise<void>;
   isAccessTokenRevoked(jti: string): Promise<boolean>;
 
+  resolveOrCreateExternalIdentity(
+    issuer: string,
+    subject: string,
+    nowIso: string,
+  ): Promise<ExternalIdentityRecord>;
+  getExternalIdentity(issuer: string, subject: string): Promise<ExternalIdentityRecord | null>;
+
+  saveOidcLoginTransaction(record: OidcLoginTransactionRecord): Promise<void>;
+  consumeOidcLoginTransaction(
+    state: string,
+    consumedAt: string,
+  ): Promise<OidcLoginTransactionRecord | null>;
+
+  createGatewaySession(record: GatewaySessionRecord): Promise<void>;
+  getGatewaySession(sessionHash: string): Promise<GatewaySessionRecord | null>;
+  revokeGatewaySession(sessionHash: string, revokedAt: string): Promise<boolean>;
+  revokeGatewaySessionsByUser(userId: string, revokedAt: string): Promise<void>;
+
   close(): Promise<void>;
 }
 
@@ -104,6 +151,9 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   private readonly authCodes = new Map<string, OAuthAuthCodeRecord>();
   private readonly refreshTokens = new Map<string, OAuthRefreshTokenRecord>();
   private readonly revokedJtis = new Map<string, string>();
+  private readonly externalIdentities = new Map<string, ExternalIdentityRecord>();
+  private readonly oidcTransactions = new Map<string, OidcLoginTransactionRecord>();
+  private readonly gatewaySessions = new Map<string, GatewaySessionRecord>();
 
   private assertOpen(): void {
     // InMemoryControlPlaneStore remains usable in tests; only SqliteControlPlaneStore guards native DB handle.
@@ -244,6 +294,82 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     return this.revokedJtis.has(jti);
   }
 
+  async resolveOrCreateExternalIdentity(
+    issuer: string,
+    subject: string,
+    nowIso: string,
+  ): Promise<ExternalIdentityRecord> {
+    const key = `${issuer}\0${subject}`;
+    const existing = this.externalIdentities.get(key);
+    if (existing) {
+      const updated = { ...existing, lastLoginAt: nowIso };
+      this.externalIdentities.set(key, updated);
+      return { ...updated };
+    }
+    const userId = `usr_${createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 24)}`;
+    for (const other of this.externalIdentities.values()) {
+      if (other.userId === userId) {
+        throw new Error('Conflicting external identity mapping');
+      }
+    }
+    const created: ExternalIdentityRecord = {
+      issuer,
+      subject,
+      userId,
+      createdAt: nowIso,
+      lastLoginAt: nowIso,
+    };
+    this.externalIdentities.set(key, created);
+    return { ...created };
+  }
+
+  async getExternalIdentity(
+    issuer: string,
+    subject: string,
+  ): Promise<ExternalIdentityRecord | null> {
+    const found = this.externalIdentities.get(`${issuer}\0${subject}`);
+    return found ? { ...found } : null;
+  }
+
+  async saveOidcLoginTransaction(record: OidcLoginTransactionRecord): Promise<void> {
+    this.oidcTransactions.set(record.state, { ...record });
+  }
+
+  async consumeOidcLoginTransaction(
+    state: string,
+    consumedAt: string,
+  ): Promise<OidcLoginTransactionRecord | null> {
+    const existing = this.oidcTransactions.get(state);
+    if (!existing || existing.consumedAt !== null) return null;
+    const updated = { ...existing, consumedAt };
+    this.oidcTransactions.set(state, updated);
+    return { ...updated };
+  }
+
+  async createGatewaySession(record: GatewaySessionRecord): Promise<void> {
+    this.gatewaySessions.set(record.sessionHash, { ...record });
+  }
+
+  async getGatewaySession(sessionHash: string): Promise<GatewaySessionRecord | null> {
+    const found = this.gatewaySessions.get(sessionHash);
+    return found ? { ...found } : null;
+  }
+
+  async revokeGatewaySession(sessionHash: string, revokedAt: string): Promise<boolean> {
+    const existing = this.gatewaySessions.get(sessionHash);
+    if (!existing || existing.revokedAt !== null) return false;
+    this.gatewaySessions.set(sessionHash, { ...existing, revokedAt });
+    return true;
+  }
+
+  async revokeGatewaySessionsByUser(userId: string, revokedAt: string): Promise<void> {
+    for (const [hash, session] of this.gatewaySessions.entries()) {
+      if (session.userId === userId && session.revokedAt === null) {
+        this.gatewaySessions.set(hash, { ...session, revokedAt });
+      }
+    }
+  }
+
   async close(): Promise<void> {
     // No-op for in-memory store.
   }
@@ -340,6 +466,36 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         jti TEXT PRIMARY KEY,
         expires_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS external_identities (
+        issuer TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        user_id TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        last_login_at TEXT NOT NULL,
+        PRIMARY KEY (issuer, subject)
+      );
+
+      CREATE TABLE IF NOT EXISTS oidc_login_transactions (
+        state TEXT PRIMARY KEY,
+        tx_secret_hash TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        code_verifier TEXT NOT NULL,
+        return_to TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS gateway_sessions (
+        session_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        issuer TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_gateway_sessions_user ON gateway_sessions(user_id);
     `);
   }
 
@@ -635,6 +791,164 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       .prepare('SELECT 1 FROM revoked_access_tokens WHERE jti = ?')
       .get(jti);
     return row !== undefined;
+  }
+
+  async resolveOrCreateExternalIdentity(
+    issuer: string,
+    subject: string,
+    nowIso: string,
+  ): Promise<ExternalIdentityRecord> {
+    this.assertOpen();
+    const txn = this.db.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT * FROM external_identities WHERE issuer = ? AND subject = ?')
+        .get(issuer, subject) as Record<string, string> | undefined;
+      if (existing) {
+        this.db
+          .prepare('UPDATE external_identities SET last_login_at = ? WHERE issuer = ? AND subject = ?')
+          .run(nowIso, issuer, subject);
+        return {
+          issuer: existing.issuer as string,
+          subject: existing.subject as string,
+          userId: existing.user_id as string,
+          createdAt: existing.created_at as string,
+          lastLoginAt: nowIso,
+        };
+      }
+      const userId = `usr_${createHash('sha256').update(`${issuer}\0${subject}`, 'utf8').digest('hex').slice(0, 24)}`;
+      this.db
+        .prepare(
+          `INSERT INTO external_identities (issuer, subject, user_id, created_at, last_login_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(issuer, subject, userId, nowIso, nowIso);
+      return {
+        issuer,
+        subject,
+        userId,
+        createdAt: nowIso,
+        lastLoginAt: nowIso,
+      };
+    });
+    return txn();
+  }
+
+  async getExternalIdentity(
+    issuer: string,
+    subject: string,
+  ): Promise<ExternalIdentityRecord | null> {
+    this.assertOpen();
+    const row = this.db
+      .prepare('SELECT * FROM external_identities WHERE issuer = ? AND subject = ?')
+      .get(issuer, subject) as Record<string, string> | undefined;
+    if (!row) return null;
+    return {
+      issuer: row.issuer as string,
+      subject: row.subject as string,
+      userId: row.user_id as string,
+      createdAt: row.created_at as string,
+      lastLoginAt: row.last_login_at as string,
+    };
+  }
+
+  async saveOidcLoginTransaction(record: OidcLoginTransactionRecord): Promise<void> {
+    this.assertOpen();
+    this.db
+      .prepare(
+        `INSERT INTO oidc_login_transactions (
+          state, tx_secret_hash, nonce, code_verifier, return_to, expires_at, consumed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.state,
+        record.txSecretHash,
+        record.nonce,
+        record.codeVerifier,
+        record.returnTo,
+        record.expiresAt,
+        record.consumedAt,
+      );
+  }
+
+  async consumeOidcLoginTransaction(
+    state: string,
+    consumedAt: string,
+  ): Promise<OidcLoginTransactionRecord | null> {
+    this.assertOpen();
+    const txn = this.db.transaction(() => {
+      const row = this.db
+        .prepare('SELECT * FROM oidc_login_transactions WHERE state = ? AND consumed_at IS NULL')
+        .get(state) as Record<string, string | null> | undefined;
+      if (!row) return null;
+      this.db
+        .prepare('UPDATE oidc_login_transactions SET consumed_at = ? WHERE state = ?')
+        .run(consumedAt, state);
+      return {
+        state: row.state as string,
+        txSecretHash: row.tx_secret_hash as string,
+        nonce: row.nonce as string,
+        codeVerifier: row.code_verifier as string,
+        returnTo: row.return_to as string,
+        expiresAt: row.expires_at as string,
+        consumedAt,
+      };
+    });
+    return txn();
+  }
+
+  async createGatewaySession(record: GatewaySessionRecord): Promise<void> {
+    this.assertOpen();
+    this.db
+      .prepare(
+        `INSERT INTO gateway_sessions (
+          session_hash, user_id, issuer, subject, created_at, expires_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.sessionHash,
+        record.userId,
+        record.issuer,
+        record.subject,
+        record.createdAt,
+        record.expiresAt,
+        record.revokedAt,
+      );
+  }
+
+  async getGatewaySession(sessionHash: string): Promise<GatewaySessionRecord | null> {
+    this.assertOpen();
+    const row = this.db
+      .prepare('SELECT * FROM gateway_sessions WHERE session_hash = ?')
+      .get(sessionHash) as Record<string, string | null> | undefined;
+    if (!row) return null;
+    return {
+      sessionHash: row.session_hash as string,
+      userId: row.user_id as string,
+      issuer: row.issuer as string,
+      subject: row.subject as string,
+      createdAt: row.created_at as string,
+      expiresAt: row.expires_at as string,
+      revokedAt: row.revoked_at ?? null,
+    };
+  }
+
+  async revokeGatewaySession(sessionHash: string, revokedAt: string): Promise<boolean> {
+    this.assertOpen();
+    const result = this.db
+      .prepare(
+        'UPDATE gateway_sessions SET revoked_at = ? WHERE session_hash = ? AND revoked_at IS NULL',
+      )
+      .run(revokedAt, sessionHash);
+    return result.changes > 0;
+  }
+
+  async revokeGatewaySessionsByUser(userId: string, revokedAt: string): Promise<void> {
+    this.assertOpen();
+    this.db
+      .prepare(
+        'UPDATE gateway_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
+      )
+      .run(revokedAt, userId);
   }
 
   async close(): Promise<void> {

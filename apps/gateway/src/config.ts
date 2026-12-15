@@ -3,6 +3,14 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { DEFAULT_TUNNEL_MAX_FRAME_BYTES } from '@webbridge/shared';
 
+export interface OidcGatewayConfig {
+  issuerUrl: string;
+  clientId: string;
+  clientSecret: string;
+  scopes: string;
+  sessionTtlSec: number;
+}
+
 export interface GatewayConfig {
   instanceId: string;
   isProduction: boolean;
@@ -12,6 +20,7 @@ export interface GatewayConfig {
   dbPath: string;
   tokenSigningSecret: string;
   allowLocalDevAuth: boolean;
+  oidc?: OidcGatewayConfig;
   allowedOrigins: string[];
   maxFrameBytes: number;
   maxHttpBodyBytes: number;
@@ -139,6 +148,51 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
     );
   }
 
+  const oidcIssuerRaw = env.WEBBRIDGE_OIDC_ISSUER?.trim() || '';
+  const oidcClientId = env.WEBBRIDGE_OIDC_CLIENT_ID?.trim() || '';
+  const oidcClientSecret = env.WEBBRIDGE_OIDC_CLIENT_SECRET?.trim() || '';
+  const anyOidcSet = Boolean(oidcIssuerRaw || oidcClientId || oidcClientSecret);
+  const allOidcSet = Boolean(oidcIssuerRaw && oidcClientId && oidcClientSecret);
+
+  if (isProd && !allOidcSet) {
+    throw new Error(
+      'CONFIGURATION_ERROR: WEBBRIDGE_OIDC_ISSUER, WEBBRIDGE_OIDC_CLIENT_ID, and WEBBRIDGE_OIDC_CLIENT_SECRET are required in production',
+    );
+  }
+  if (anyOidcSet && !allOidcSet) {
+    throw new Error(
+      'CONFIGURATION_ERROR: Partial OIDC configuration provided; set WEBBRIDGE_OIDC_ISSUER, WEBBRIDGE_OIDC_CLIENT_ID, and WEBBRIDGE_OIDC_CLIENT_SECRET together',
+    );
+  }
+
+  let oidc: OidcGatewayConfig | undefined;
+  if (allOidcSet) {
+    let parsedIssuer: URL;
+    try {
+      parsedIssuer = new URL(oidcIssuerRaw);
+    } catch {
+      throw new Error(`CONFIGURATION_ERROR: Malformed WEBBRIDGE_OIDC_ISSUER "${oidcIssuerRaw}"`);
+    }
+    if (
+      parsedIssuer.username !== '' ||
+      parsedIssuer.password !== '' ||
+      parsedIssuer.search !== '' ||
+      parsedIssuer.hash !== ''
+    ) {
+      throw new Error('CONFIGURATION_ERROR: WEBBRIDGE_OIDC_ISSUER must not contain credentials, query, or hash');
+    }
+    if (isProd && parsedIssuer.protocol !== 'https:') {
+      throw new Error('SECURITY_ERROR: WEBBRIDGE_OIDC_ISSUER must use https:// in production');
+    }
+    oidc = {
+      issuerUrl: oidcIssuerRaw.replace(/\/+$/, ''),
+      clientId: oidcClientId,
+      clientSecret: oidcClientSecret,
+      scopes: env.WEBBRIDGE_OIDC_SCOPES?.trim() || 'openid',
+      sessionTtlSec: parsePositiveInt(env.WEBBRIDGE_OIDC_SESSION_TTL_SEC, 86_400),
+    };
+  }
+
   return {
     instanceId: env.WEBBRIDGE_GATEWAY_INSTANCE_ID?.trim() || `gw-${randomBytes(6).toString('hex')}`,
     isProduction: isProd,
@@ -148,6 +202,7 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
     dbPath: env.WEBBRIDGE_GATEWAY_DB_PATH?.trim() || getDefaultGatewayDbPath(),
     tokenSigningSecret,
     allowLocalDevAuth,
+    ...(oidc ? { oidc } : {}),
     allowedOrigins,
     maxFrameBytes: parsePositiveInt(env.WEBBRIDGE_GATEWAY_MAX_FRAME_BYTES, DEFAULT_TUNNEL_MAX_FRAME_BYTES),
     maxHttpBodyBytes: parsePositiveInt(env.WEBBRIDGE_GATEWAY_MAX_BODY_BYTES, 2 * 1024 * 1024),

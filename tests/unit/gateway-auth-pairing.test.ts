@@ -387,6 +387,9 @@ describe('Gateway OAuth 2.1, PKCE, pairing, and rate limiting', () => {
       WEBBRIDGE_GATEWAY_PUBLIC_URL: 'https://gateway.example.com/',
       WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'prod-secret-at-least-32-chars-long',
       WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS: 'https://claude.ai,https://chatgpt.com',
+      WEBBRIDGE_OIDC_ISSUER: 'https://tenant.us.auth0.com',
+      WEBBRIDGE_OIDC_CLIENT_ID: 'oidc-client-id',
+      WEBBRIDGE_OIDC_CLIENT_SECRET: 'oidc-client-secret',
     });
     expect(prodCfg.publicBaseUrl).toBe('https://gateway.example.com');
     expect(prodCfg.allowedOrigins).toEqual(['https://claude.ai', 'https://chatgpt.com']);
