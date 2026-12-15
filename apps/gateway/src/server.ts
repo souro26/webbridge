@@ -608,6 +608,8 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
             refreshToken: fields.refresh_token,
             clientId: fields.client_id,
             clientSecret: fields.client_secret,
+            clientAssertionType: fields.client_assertion_type,
+            clientAssertion: fields.client_assertion,
             resource: fields.resource,
           });
           writeJson(res, 200, tokens);
@@ -627,6 +629,8 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
             code: fields.code,
             clientId: fields.client_id,
             clientSecret: fields.client_secret,
+            clientAssertionType: fields.client_assertion_type,
+            clientAssertion: fields.client_assertion,
             redirectUri: fields.redirect_uri,
             codeVerifier: fields.code_verifier,
             resource: fields.resource,
@@ -644,6 +648,8 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
           token: fields.token,
           clientId: fields.client_id,
           clientSecret: fields.client_secret,
+          clientAssertionType: fields.client_assertion_type,
+          clientAssertion: fields.client_assertion,
         });
         res.writeHead(200);
         res.end();
@@ -952,6 +958,12 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
       writeJson(res, 404, { error: 'not_found', message: 'Route not found' });
     } catch (err) {
       if (err instanceof OAuthError) {
+        logger.warn('OAuth request rejected', {
+          pathname,
+          statusCode: err.statusCode,
+          errorCode: err.errorCode,
+          message: err.message,
+        });
         writeJson(res, err.statusCode, {
           error: err.errorCode,
           error_description: err.message,

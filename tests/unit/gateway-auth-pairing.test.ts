@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -441,7 +441,7 @@ describe('Gateway OAuth 2.1, PKCE, pairing, and rate limiting', () => {
           WEBBRIDGE_GATEWAY_DB_PATH: dbPath,
           WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'test-lifecycle-secret-32-chars-!!',
         });
-        const gw = createGatewayServer({ config: cfg });
+    const gw = createGatewayServer({ config: cfg });
         const info = await gw.start();
         const healthRes = await fetch(`${info.url}/health`);
         expect(healthRes.status).toBe(200);
@@ -450,5 +450,118 @@ describe('Gateway OAuth 2.1, PKCE, pairing, and rate limiting', () => {
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('supports RFC 7523 private_key_jwt for CIMD clients like ChatGPT Web and rejects invalid assertions', async () => {
+    let clock = 1_000_000_000;
+    const store = new InMemoryControlPlaneStore();
+    const broker = new LocalInProcessBroker();
+    const pairing = new PairingService(store, broker, 60_000, () => clock);
+
+    const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privateKeyPem = rsa.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+    const publicJwk = rsa.publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
+
+    const chatgptClientId = 'https://chatgpt.com/oauth/test-client/client.json';
+    const chatgptRedirect = 'https://chatgpt.com/connector/oauth/test-client';
+    const chatgptJwksUri = 'https://chatgpt.com/oauth/jwks.json';
+
+    const oauth = new OAuthService(store, {
+      publicBaseUrl: 'https://gateway.example.com',
+      tokenSigningSecret: 'test-signing-secret-32-bytes-long!!',
+      accessTokenTtlSec: 900,
+      refreshTokenTtlSec: 3600,
+      authCodeTtlSec: 120,
+      fetchClientMetadata: async (url) => {
+        if (url === chatgptClientId) {
+          return {
+            client_id: chatgptClientId,
+            client_name: 'ChatGPT',
+            redirect_uris: [chatgptRedirect],
+            grant_types: ['authorization_code', 'refresh_token'],
+            response_types: ['code'],
+            token_endpoint_auth_method: 'private_key_jwt',
+            token_endpoint_auth_signing_alg: 'RS256',
+            jwks_uri: chatgptJwksUri,
+          };
+        }
+        if (url === chatgptJwksUri) {
+          return { keys: [{ ...publicJwk, kid: 'k1', use: 'sig', alg: 'RS256' }] };
+        }
+        throw new Error('404');
+      },
+      now: () => clock,
+    });
+
+    const { publicKey } = generateKeyPairSync('ed25519', {
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const started = await pairing.startPairing({ deviceId: 'dev-gpt', publicKeyPem: publicKey });
+    await pairing.approvePairing(started.pairingCode, 'user-gpt');
+
+    const { verifier, challenge } = pkcePair();
+    const validated = await oauth.validateAuthorizationRequest({
+      responseType: 'code',
+      clientId: chatgptClientId,
+      redirectUri: chatgptRedirect,
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      state: 'gpt-state',
+      scope: 'mcp:tools mcp:devices offline_access',
+      resource: 'https://gateway.example.com/mcp',
+    });
+
+    const code = await oauth.issueAuthorizationCode({
+      clientId: chatgptClientId,
+      userId: 'user-gpt',
+      deviceId: 'dev-gpt',
+      redirectUri: validated.redirectUri,
+      codeChallenge: validated.codeChallenge,
+      resource: validated.resource,
+      scope: validated.scope,
+    });
+
+    const makeAssertion = (aud: string) => {
+      const nowSec = Math.floor(clock / 1000);
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'k1' })).toString('base64url');
+      const payload = Buffer.from(
+        JSON.stringify({
+          iss: chatgptClientId,
+          sub: chatgptClientId,
+          aud,
+          iat: nowSec,
+          exp: nowSec + 60,
+          jti: randomBytes(8).toString('hex'),
+        }),
+      ).toString('base64url');
+      const sig = sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKeyPem).toString('base64url');
+      return `${header}.${payload}.${sig}`;
+    };
+
+    // Wrong audience rejected
+    await expect(
+      oauth.exchangeAuthorizationCode({
+        code,
+        clientId: chatgptClientId,
+        clientAssertionType: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+        clientAssertion: makeAssertion('https://wrong.example.com/oauth/token'),
+        redirectUri: chatgptRedirect,
+        codeVerifier: verifier,
+      }),
+    ).rejects.toMatchObject({ errorCode: 'invalid_client' });
+
+    // Valid assertion succeeds (mint fresh code since first attempt failed before consuming)
+    const tokens = await oauth.exchangeAuthorizationCode({
+      code,
+      clientId: chatgptClientId,
+      clientAssertionType: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+      clientAssertion: makeAssertion('https://gateway.example.com/oauth/token'),
+      redirectUri: chatgptRedirect,
+      codeVerifier: verifier,
+      resource: 'https://gateway.example.com/mcp',
+    });
+    expect(tokens.access_token).toBeTruthy();
+    expect(tokens.refresh_token).toBeTruthy();
   });
 });

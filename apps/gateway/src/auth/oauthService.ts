@@ -1,4 +1,13 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  createHash,
+  createHmac,
+  createPublicKey,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+  verify,
+  type JsonWebKey,
+} from 'node:crypto';
 import type { ControlPlaneStore, OAuthClientRecord } from '../store/controlPlaneStore.js';
 
 export const SUPPORTED_SCOPES = ['mcp:tools', 'mcp:devices', 'offline_access'] as const;
@@ -211,7 +220,8 @@ export class OAuthService {
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
-      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'private_key_jwt'],
+      token_endpoint_auth_signing_alg_values_supported: ['RS256', 'ES256', 'EdDSA'],
       client_id_metadata_document_supported: true,
       scopes_supported: [...SUPPORTED_SCOPES],
     };
@@ -371,6 +381,8 @@ export class OAuthService {
     code?: string;
     clientId?: string;
     clientSecret?: string;
+    clientAssertionType?: string;
+    clientAssertion?: string;
     redirectUri?: string;
     codeVerifier?: string;
     resource?: string;
@@ -381,11 +393,16 @@ export class OAuthService {
     refresh_token: string;
     scope: string;
   }> {
-    if (!params.code || !params.clientId || !params.redirectUri || !params.codeVerifier) {
+    if (!params.code || !params.redirectUri || !params.codeVerifier) {
       throw new OAuthError('invalid_request', 'Missing required token parameters');
     }
 
-    const client = await this.authenticateClient(params.clientId, params.clientSecret);
+    const client = await this.authenticateClient(
+      params.clientId,
+      params.clientSecret,
+      params.clientAssertionType,
+      params.clientAssertion,
+    );
     const nowIso = new Date(this.now()).toISOString();
     const record = await this.store.consumeAuthCode(sha256Hex(params.code), nowIso);
 
@@ -426,6 +443,8 @@ export class OAuthService {
     refreshToken?: string;
     clientId?: string;
     clientSecret?: string;
+    clientAssertionType?: string;
+    clientAssertion?: string;
     resource?: string;
   }): Promise<{
     access_token: string;
@@ -434,11 +453,16 @@ export class OAuthService {
     refresh_token: string;
     scope: string;
   }> {
-    if (!params.refreshToken || !params.clientId) {
-      throw new OAuthError('invalid_request', 'refresh_token and client_id are required');
+    if (!params.refreshToken) {
+      throw new OAuthError('invalid_request', 'refresh_token is required');
     }
 
-    const client = await this.authenticateClient(params.clientId, params.clientSecret);
+    const client = await this.authenticateClient(
+      params.clientId,
+      params.clientSecret,
+      params.clientAssertionType,
+      params.clientAssertion,
+    );
     const tokenHash = sha256Hex(params.refreshToken);
     const existing = await this.store.getRefreshToken(tokenHash);
 
@@ -490,12 +514,19 @@ export class OAuthService {
     token?: string;
     clientId?: string;
     clientSecret?: string;
+    clientAssertionType?: string;
+    clientAssertion?: string;
   }): Promise<void> {
     if (!params.token) {
       throw new OAuthError('invalid_request', 'token is required');
     }
-    if (params.clientId) {
-      await this.authenticateClient(params.clientId, params.clientSecret);
+    if (params.clientId || params.clientAssertion) {
+      await this.authenticateClient(
+        params.clientId,
+        params.clientSecret,
+        params.clientAssertionType,
+        params.clientAssertion,
+      );
     }
 
     const nowIso = new Date(this.now()).toISOString();
@@ -595,12 +626,36 @@ export class OAuthService {
     }
 
     const authMethod = doc.token_endpoint_auth_method ?? 'none';
-    if (authMethod !== 'none') {
+    if (authMethod !== 'none' && authMethod !== 'private_key_jwt') {
       throw new OAuthError(
         'invalid_client',
-        'CIMD clients currently only support token_endpoint_auth_method="none"',
+        'CIMD clients only support token_endpoint_auth_method="none" or "private_key_jwt"',
         errorStatus,
       );
+    }
+
+    let jwksUri: string | undefined;
+    let inlineJwks: Array<Record<string, unknown>> | undefined;
+    if (authMethod === 'private_key_jwt') {
+      if (typeof doc.jwks_uri === 'string') {
+        if (!isValidRedirectUri(doc.jwks_uri) || !doc.jwks_uri.startsWith('https://')) {
+          throw new OAuthError('invalid_client', 'CIMD jwks_uri must be a valid https:// URL', errorStatus);
+        }
+        jwksUri = doc.jwks_uri;
+      } else if (
+        doc.jwks &&
+        typeof doc.jwks === 'object' &&
+        !Array.isArray(doc.jwks) &&
+        Array.isArray((doc.jwks as { keys?: unknown }).keys)
+      ) {
+        inlineJwks = (doc.jwks as { keys: Array<Record<string, unknown>> }).keys;
+      } else {
+        throw new OAuthError(
+          'invalid_client',
+          'CIMD private_key_jwt client must provide jwks_uri or jwks',
+          errorStatus,
+        );
+      }
     }
 
     if (
@@ -631,16 +686,48 @@ export class OAuthService {
         ? doc.grant_types.filter((g): g is string => typeof g === 'string')
         : ['authorization_code', 'refresh_token'],
       responseTypes: ['code'],
-      tokenEndpointAuthMethod: 'none',
+      tokenEndpointAuthMethod: authMethod,
+      ...(jwksUri ? { jwksUri } : {}),
+      ...(inlineJwks ? { jwks: inlineJwks } : {}),
+      ...(typeof doc.token_endpoint_auth_signing_alg === 'string'
+        ? { tokenEndpointAuthSigningAlg: doc.token_endpoint_auth_signing_alg }
+        : {}),
       createdAt: new Date(this.now()).toISOString(),
     };
   }
 
   private async authenticateClient(
-    clientId: string,
+    clientId: string | undefined,
     clientSecret?: string,
+    clientAssertionType?: string,
+    clientAssertion?: string,
   ): Promise<OAuthClientRecord> {
-    const client = await this.resolveClient(clientId, 401);
+    let resolvedClientId = clientId?.trim() || '';
+    if (
+      !resolvedClientId &&
+      clientAssertionType === 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer' &&
+      clientAssertion
+    ) {
+      const parts = clientAssertion.split('.');
+      if (parts.length === 3) {
+        try {
+          const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as {
+            sub?: unknown;
+          };
+          if (typeof payload.sub === 'string' && payload.sub.trim()) {
+            resolvedClientId = payload.sub.trim();
+          }
+        } catch {
+          // Will fail below as invalid_client
+        }
+      }
+    }
+
+    if (!resolvedClientId) {
+      throw new OAuthError('invalid_client', 'client_id is required', 401);
+    }
+
+    const client = await this.resolveClient(resolvedClientId, 401);
     if (client.tokenEndpointAuthMethod === 'client_secret_post') {
       if (!clientSecret || !client.clientSecretHash) {
         throw new OAuthError('invalid_client', 'Client secret required', 401);
@@ -648,8 +735,117 @@ export class OAuthService {
       if (!safeEqual(sha256Hex(clientSecret), client.clientSecretHash)) {
         throw new OAuthError('invalid_client', 'Invalid client secret', 401);
       }
+    } else if (client.tokenEndpointAuthMethod === 'private_key_jwt') {
+      if (
+        clientAssertionType !== 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer' ||
+        !clientAssertion
+      ) {
+        throw new OAuthError('invalid_client', 'Valid private_key_jwt client_assertion is required', 401);
+      }
+      await this.verifyClientAssertion(client, clientAssertion);
     }
     return client;
+  }
+
+  private async verifyClientAssertion(client: OAuthClientRecord, assertion: string): Promise<void> {
+    const parts = assertion.split('.');
+    if (parts.length !== 3) {
+      throw new OAuthError('invalid_client', 'Malformed client_assertion JWT', 401);
+    }
+    const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
+    let header: Record<string, unknown>;
+    let claims: Record<string, unknown>;
+    try {
+      header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as Record<string, unknown>;
+      claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Record<string, unknown>;
+    } catch {
+      throw new OAuthError('invalid_client', 'Invalid client_assertion encoding', 401);
+    }
+
+    const algMap = new Map<string, string | null>([
+      ['RS256', 'RSA-SHA256'],
+      ['RS384', 'RSA-SHA384'],
+      ['RS512', 'RSA-SHA512'],
+      ['ES256', 'SHA256'],
+      ['ES384', 'SHA384'],
+      ['ES512', 'SHA512'],
+      ['EdDSA', null],
+    ]);
+    const alg = typeof header.alg === 'string' ? header.alg : '';
+    if (!algMap.has(alg)) {
+      throw new OAuthError('invalid_client', 'Unsupported client_assertion signing algorithm', 401);
+    }
+    if (client.tokenEndpointAuthSigningAlg && alg !== client.tokenEndpointAuthSigningAlg) {
+      throw new OAuthError('invalid_client', 'client_assertion alg does not match client metadata', 401);
+    }
+
+    let jwkList: Array<Record<string, unknown>> = client.jwks ?? [];
+    if (client.jwksUri) {
+      let rawJwks: unknown;
+      try {
+        rawJwks = await this.fetchClientMetadata(client.jwksUri);
+      } catch {
+        throw new OAuthError('invalid_client', 'Failed to fetch client jwks_uri', 401);
+      }
+      if (
+        !rawJwks ||
+        typeof rawJwks !== 'object' ||
+        !Array.isArray((rawJwks as { keys?: unknown }).keys)
+      ) {
+        throw new OAuthError('invalid_client', 'Invalid client JWKS document', 401);
+      }
+      jwkList = (rawJwks as { keys: Array<Record<string, unknown>> }).keys;
+    }
+
+    const kid = typeof header.kid === 'string' ? header.kid : undefined;
+    const candidates = kid ? jwkList.filter((k) => k.kid === kid) : jwkList;
+    const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
+    const signature = Buffer.from(sigB64, 'base64url');
+    const hashAlg = algMap.get(alg) ?? null;
+
+    let verified = false;
+    for (const rawJwk of candidates) {
+      if (typeof rawJwk.use === 'string' && rawJwk.use !== 'sig') continue;
+      if (typeof rawJwk.alg === 'string' && rawJwk.alg !== alg) continue;
+      try {
+        const keyObj = createPublicKey({ key: rawJwk as JsonWebKey, format: 'jwk' });
+        const ok = verify(
+          hashAlg,
+          signingInput,
+          alg.startsWith('ES') ? { key: keyObj, dsaEncoding: 'ieee-p1363' } : keyObj,
+          signature,
+        );
+        if (ok) {
+          verified = true;
+          break;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    if (!verified) {
+      throw new OAuthError('invalid_client', 'Invalid client_assertion signature', 401);
+    }
+
+    if (claims.iss !== client.clientId || claims.sub !== client.clientId) {
+      throw new OAuthError('invalid_client', 'client_assertion iss/sub mismatch', 401);
+    }
+    const tokenEndpoint = `${this.options.publicBaseUrl}/oauth/token`;
+    const validAudiences = new Set([tokenEndpoint, this.options.publicBaseUrl]);
+    const audOk =
+      (typeof claims.aud === 'string' && validAudiences.has(claims.aud)) ||
+      (Array.isArray(claims.aud) && claims.aud.some((a) => typeof a === 'string' && validAudiences.has(a)));
+    if (!audOk) {
+      throw new OAuthError('invalid_client', 'client_assertion audience mismatch', 401);
+    }
+
+    const nowSec = Math.floor(this.now() / 1000);
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || nowSec >= claims.exp + 30) {
+      throw new OAuthError('invalid_client', 'client_assertion has expired', 401);
+    }
+    if (typeof claims.nbf === 'number' && (!Number.isFinite(claims.nbf) || nowSec + 30 < claims.nbf)) {
+      throw new OAuthError('invalid_client', 'client_assertion is not yet valid', 401);
+    }
   }
 
   private async issueTokenPair(params: {

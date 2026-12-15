@@ -30,7 +30,10 @@ export interface OAuthClientRecord {
   redirectUris: string[];
   grantTypes: string[];
   responseTypes: string[];
-  tokenEndpointAuthMethod: 'none' | 'client_secret_post';
+  tokenEndpointAuthMethod: 'none' | 'client_secret_post' | 'private_key_jwt';
+  jwksUri?: string;
+  jwks?: Array<Record<string, unknown>>;
+  tokenEndpointAuthSigningAlg?: string;
   createdAt: string;
 }
 
@@ -655,7 +658,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
       redirectUris: JSON.parse(row.redirect_uris_json as string) as string[],
       grantTypes: JSON.parse(row.grant_types_json as string) as string[],
       responseTypes: JSON.parse(row.response_types_json as string) as string[],
-      tokenEndpointAuthMethod: row.token_endpoint_auth_method as 'none' | 'client_secret_post',
+      tokenEndpointAuthMethod: row.token_endpoint_auth_method as 'none' | 'client_secret_post' | 'private_key_jwt',
       createdAt: row.created_at as string,
     };
   }
