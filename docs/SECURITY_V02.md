@@ -14,7 +14,7 @@
 | `crypto.timingSafeEqual`, 5s auth timeout, post-auth socket replacement | **Implemented & Tested** | `apps/mcp-server/src/transport/websocketTransport.ts`. |
 | `http:` / `https:` URL scheme enforcement | **Implemented & Tested** | `apps/extension/src/background/index.ts` (`validateHttpUrl`). |
 | `input[type="password"]` hard-block (`SENSITIVE_FIELD_BLOCKED`) | **Implemented & Tested** | `apps/extension/src/content/index.ts`; tested in `tests/e2e/extension-mcp.spec.ts`. |
-| Out-of-band Chrome UI confirmation (`CONFIRMATION_REQUIRED`) | **Implemented & Tested** | `apps/extension/src/content/index.ts` + `background/index.ts`; tested in `tests/e2e/extension-mcp.spec.ts`. |
+| Per-action human confirmation (owned by AI/MCP client) | **Delegated to Connected AI Client** | WebBridge enforces site permissions, authentication, and `SENSITIVE_FIELD_BLOCKED`; it does not prompt a second per-action approval queue in the extension UI. |
 | Explicit `approvalStatus: 'pending'` memory staging | **Implemented & Tested** | `packages/memory-core/src/repository.ts`; tested in `sqlite-memory.test.ts` & `mcp-server.test.ts`. |
 | Ed25519 device identity, keypair consistency check, challenge-response WSS auth | **Implemented & Tested** | `apps/mcp-server/src/transport/deviceAuth.ts` + `apps/gateway/src/tunnel/tunnelManager.ts`. |
 | OAuth 2.1 + PKCE (`S256`), RFC 9728 / 8414 / 7591, refresh rotation + reuse revocation, RFC 7009 | **Implemented & Tested** | `apps/gateway/src/auth/oauthService.ts`; tested in `tests/unit/gateway-auth-pairing.test.ts`. |

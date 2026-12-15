@@ -1,6 +1,5 @@
 import type { ErrorCode, SemanticElement } from '@webbridge/shared';
 import {
-  classifySensitiveClickTarget,
   classifySensitiveField,
   parseBooleanControlValue,
   setNativeInputValue,
@@ -351,37 +350,6 @@ function handleContentMessage(
     if (isControlDisabled(element)) {
       sendResponse(
         contentError('VALIDATION_ERROR', `Target element "${resolvedSelector}" is disabled`),
-      );
-      return true;
-    }
-
-    const classification = classifySensitiveClickTarget(element);
-    const tag = element.tagName.toLowerCase();
-    const type =
-      element instanceof HTMLButtonElement || element instanceof HTMLInputElement
-        ? element.type
-        : undefined;
-    const formAction = element.closest('form')?.getAttribute('action') ?? undefined;
-    const elementText = element.textContent?.replace(/\s+/g, ' ').trim().slice(0, 120) || undefined;
-
-    if (classification.sensitive && message.authorizedByHuman !== true) {
-      sendResponse(
-        contentError(
-          'CONFIRMATION_REQUIRED',
-          'Sensitive action requires explicit human approval in the WebBridge extension UI.',
-          {
-            inspection: {
-              tag,
-              selector: resolvedSelector,
-              ...(elementId ? { elementId } : {}),
-              ...(elementText ? { text: elementText } : {}),
-              ...(type ? { type } : {}),
-              ...(formAction ? { formAction } : {}),
-              targetDescription: classification.targetDescription,
-              consequences: classification.consequences,
-            },
-          },
-        ),
       );
       return true;
     }

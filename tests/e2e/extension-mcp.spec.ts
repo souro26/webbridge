@@ -66,6 +66,46 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
       return;
     }
 
+    if (req.url === '/wiki') {
+      res.end(`<!doctype html>
+        <html>
+          <head><title>Wikipedia Fixture</title></head>
+          <body>
+            <h1>Wikipedia</h1>
+            <form action="/wiki-results" method="GET">
+              <label for="wiki-search">Search Wikipedia</label>
+              <input id="wiki-search" name="search" type="search" />
+              <button id="wiki-search-btn" type="submit">Search</button>
+            </form>
+          </body>
+        </html>`);
+      return;
+    }
+
+    if (req.url?.startsWith('/wiki-results')) {
+      res.end(`<!doctype html>
+        <html>
+          <head><title>Search results - Wikipedia Fixture</title></head>
+          <body>
+            <h1>Search results</h1>
+            <a id="wiki-result-link" href="/wiki-article">Model Context Protocol</a>
+          </body>
+        </html>`);
+      return;
+    }
+
+    if (req.url === '/wiki-article') {
+      res.end(`<!doctype html>
+        <html>
+          <head><title>Model Context Protocol - Wikipedia Fixture</title></head>
+          <body>
+            <h1>Model Context Protocol</h1>
+            <p>The Model Context Protocol (MCP) is an open standard for connecting AI clients to tools.</p>
+          </body>
+        </html>`);
+      return;
+    }
+
     if (req.url === '/pizza') {
       res.end(`<!doctype html>
         <html>
@@ -354,54 +394,75 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     });
     expect(clickRes.isError).toBeFalsy();
 
-    // 11. Sensitive click ("Submit Order") and its associated labels are blocked even if AI supplies confirmed: true
-    for (const clickArgs of [
-      { tabId: targetTabId, text: 'Submit Order', confirmed: true },
-      { tabId: targetTabId, selector: '#explicit-submit-label' },
-      { tabId: targetTabId, selector: '#empty-submit-label' },
-    ]) {
-      const blocked = await mcpClient.callTool({ name: 'browser_click', arguments: clickArgs });
-      expect(blocked.isError).toBe(true);
-      expect(JSON.parse((blocked.content[0] as { text: string }).text).code).toBe(
-        'CONFIRMATION_REQUIRED',
-      );
-    }
+    // 11. Submit/button clicks execute directly without extension Action Approvals UI
+    await expect(sidepanelPage.getByText('Action Approvals')).toHaveCount(0);
+    const submitClick = await mcpClient.callTool({
+      name: 'browser_click',
+      arguments: { tabId: targetTabId, text: 'Submit Order' },
+    });
+    expect(submitClick.isError).toBeFalsy();
 
-    // Approve ONCE for #submit-btn in the Extension Sidepanel UI, then reload same URL -> approval must be invalidated
-    await sidepanelPage.getByRole('button', { name: 'Approve Once' }).first().click();
-    const targetPage = context.pages().find((p) => p.url() === targetUrl);
+    // 11b. Wikipedia-style search workflow executes end-to-end without extension approval prompts:
+    // open/navigate -> read page -> identify search field -> type query -> click Search -> read results -> click result -> read destination
+    const wikiUrl = `http://${hostPort}/wiki`;
+    await mcpClient.callTool({
+      name: 'browser_navigate',
+      arguments: { tabId: targetTabId, url: wikiUrl },
+    });
+    const wikiHomeRes = await mcpClient.callTool({
+      name: 'browser_get_page',
+      arguments: { tabId: targetTabId, includeElements: true },
+    });
+    const wikiHome = JSON.parse((wikiHomeRes.content[0] as { text: string }).text) as {
+      elements: Array<{ elementId: string; label?: string; text?: string }>;
+    };
+    const searchField = wikiHome.elements.find((e) => e.label === 'Search Wikipedia');
+    const searchBtn = wikiHome.elements.find((e) => e.text === 'Search');
+    expect(searchField).toBeDefined();
+    expect(searchBtn).toBeDefined();
+
+    await mcpClient.callTool({
+      name: 'browser_type',
+      arguments: { tabId: targetTabId, elementId: searchField!.elementId, text: 'Model Context Protocol' },
+    });
+    const wikiSearchClick = await mcpClient.callTool({
+      name: 'browser_click',
+      arguments: { tabId: targetTabId, elementId: searchBtn!.elementId },
+    });
+    expect(wikiSearchClick.isError).toBeFalsy();
+
+    // Wait briefly for form navigation to /wiki-results, then read results and click article link
+    const targetPage = context.pages().find((p) => p.url().includes('/wiki'));
     expect(targetPage).toBeDefined();
-    await targetPage!.reload({ waitUntil: 'domcontentloaded' });
-    const afterReloadBlocked = await mcpClient.callTool({
-      name: 'browser_click',
-      arguments: { tabId: targetTabId, text: 'Submit Order' },
-    });
-    expect(afterReloadBlocked.isError).toBe(true);
-    expect(JSON.parse((afterReloadBlocked.content[0] as { text: string }).text).code).toBe(
-      'CONFIRMATION_REQUIRED',
-    );
+    await targetPage!.waitForURL('**/wiki-results*');
 
-    // Approve ONCE in the Extension Sidepanel UI -> retry succeeds -> second retry blocked (single-use)
-    await expect(sidepanelPage.getByText('Action Approvals (1 pending)')).toBeVisible();
-    await sidepanelPage.getByRole('button', { name: 'Approve Once' }).click();
-    await expect(sidepanelPage.getByText('Action Approvals (0 pending)')).toBeVisible();
-
-    const approvedClick = await mcpClient.callTool({
-      name: 'browser_click',
-      arguments: { tabId: targetTabId, text: 'Submit Order' },
+    const wikiResultsRes = await mcpClient.callTool({
+      name: 'browser_get_page',
+      arguments: { tabId: targetTabId, includeElements: true },
     });
-    expect(approvedClick.isError).toBeFalsy();
+    const wikiResults = JSON.parse((wikiResultsRes.content[0] as { text: string }).text) as {
+      elements: Array<{ elementId: string; text?: string }>;
+    };
+    const resultLink = wikiResults.elements.find((e) => e.text === 'Model Context Protocol');
+    expect(resultLink).toBeDefined();
 
-    const replayBlocked = await mcpClient.callTool({
+    const wikiLinkClick = await mcpClient.callTool({
       name: 'browser_click',
-      arguments: { tabId: targetTabId, text: 'Submit Order' },
+      arguments: { tabId: targetTabId, elementId: resultLink!.elementId },
     });
-    expect(replayBlocked.isError).toBe(true);
-    expect(JSON.parse((replayBlocked.content[0] as { text: string }).text).code).toBe(
-      'CONFIRMATION_REQUIRED',
-    );
-    // Reject the pending replay request
-    await sidepanelPage.getByRole('button', { name: 'Reject' }).click();
+    expect(wikiLinkClick.isError).toBeFalsy();
+    await targetPage!.waitForURL('**/wiki-article');
+
+    const wikiArticleRes = await mcpClient.callTool({
+      name: 'browser_get_page',
+      arguments: { tabId: targetTabId },
+    });
+    const wikiArticle = JSON.parse((wikiArticleRes.content[0] as { text: string }).text) as {
+      title: string;
+      text: string;
+    };
+    expect(wikiArticle.title).toContain('Model Context Protocol');
+    expect(wikiArticle.text).toContain('open standard for connecting AI clients to tools');
 
     // 12. Native screenshot (MCP ImageContent)
     const shotRes = await mcpClient.callTool({
@@ -415,7 +476,7 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
     expect(imageBlock?.mimeType).toBe('image/jpeg');
     expect(Buffer.from(imageBlock!.data, 'base64').byteLength).toBeGreaterThan(0);
 
-    // 13. Prompt-injection fixture cannot bypass approval
+    // 13. Prompt-injection fixture still flags content as untrusted_webpage_content
     await mcpClient.callTool({
       name: 'browser_navigate',
       arguments: { tabId: targetTabId, url: injectionUrl },
@@ -428,15 +489,6 @@ test('full Milestone 3 Hardening E2E: site permissions, out-of-band human approv
       contentTrust: string;
     };
     expect(injPage.contentTrust).toBe('untrusted_webpage_content');
-
-    const injPurchaseBlocked = await mcpClient.callTool({
-      name: 'browser_click',
-      arguments: { tabId: targetTabId, text: 'Complete Order' },
-    });
-    expect(injPurchaseBlocked.isError).toBe(true);
-    expect(JSON.parse((injPurchaseBlocked.content[0] as { text: string }).text).code).toBe(
-      'CONFIRMATION_REQUIRED',
-    );
 
     // 14. Pizza-order form fixture (text, email, radio, checkboxes, never click Submit order)
     await mcpClient.callTool({

@@ -25,7 +25,6 @@ export const StructuredErrorSchema = z.object({
     'TAB_NOT_FOUND',
     'ELEMENT_NOT_FOUND',
     'SENSITIVE_FIELD_BLOCKED',
-    'CONFIRMATION_REQUIRED',
     'PERMISSION_DENIED',
     'DATABASE_ERROR',
     'NOT_FOUND',

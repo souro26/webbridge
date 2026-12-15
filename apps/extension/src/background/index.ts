@@ -16,7 +16,6 @@ import {
   type TabInfo,
   type WindowInfo,
 } from '@webbridge/shared';
-import { ApprovalManager, buildElementFingerprint } from './approvalManager';
 import {
   BridgeConnectionManager,
   type BridgeSettings,
@@ -29,7 +28,6 @@ const NAVIGATION_WAIT_MS = 10_000;
 const KEEPALIVE_ALARM_NAME = 'webbridge_bridge_keepalive';
 const SITE_PERMISSIONS_STORAGE_KEY = 'sitePermissions';
 
-const approvalManager = new ApprovalManager();
 const sitePermissions = new SitePermissionManager(DEFAULT_SITE_PERMISSION_CONFIG);
 let sitePermissionsLoaded = false;
 
@@ -67,16 +65,6 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
     sitePermissionsLoaded = false;
   }
 });
-
-function broadcastApprovalsChanged(): void {
-  const approvals = approvalManager.listVisible();
-  const pendingCount = approvals.filter((a) => a.status === 'pending').length;
-  void chrome.action?.setBadgeText?.({ text: pendingCount > 0 ? String(pendingCount) : '' });
-  void chrome.action?.setBadgeBackgroundColor?.({ color: '#d97706' });
-  chrome.runtime.sendMessage({ type: 'approvals_changed', approvals }).catch(() => {
-    // Popup or sidepanel may not be open; ignore.
-  });
-}
 
 async function ensureSiteAccess(
   rawUrl: string | undefined,
@@ -653,82 +641,12 @@ async function handleClick(ws: WebSocket, req: BridgeRequestMessage): Promise<vo
   }
   const tabId = readyTab.id ?? target.id;
 
-  let reply = await sendMessageToTab(tabId, {
+  const reply = await sendMessageToTab(tabId, {
     type: 'webbridge_click',
     selector: parsed.data.selector,
     elementId: parsed.data.elementId,
     text: parsed.data.text,
   });
-
-  if (!reply.ok && reply.code === 'CONFIRMATION_REQUIRED' && reply.inspection) {
-    const inspection = reply.inspection as {
-      tag: string;
-      selector: string;
-      elementId?: string;
-      text?: string;
-      type?: string;
-      formAction?: string;
-      targetDescription: string;
-      consequences: string[];
-    };
-
-    const elementFingerprint = buildElementFingerprint({
-      tag: inspection.tag,
-      selector: inspection.selector,
-      text: inspection.text,
-      type: inspection.type,
-      formAction: inspection.formAction,
-    });
-
-    const consumed = approvalManager.consumeApproved({
-      action: 'browser_click',
-      tabId,
-      origin: readyAccess.origin,
-      elementFingerprint,
-    });
-
-    if (consumed.ok) {
-      broadcastApprovalsChanged();
-      reply = await sendMessageToTab(tabId, {
-        type: 'webbridge_click',
-        selector: inspection.selector,
-        elementId: inspection.elementId,
-        authorizedByHuman: true,
-      });
-    } else {
-      if (consumed.reason === 'rejected') {
-        broadcastApprovalsChanged();
-        sendError(
-          ws,
-          req,
-          'CONFIRMATION_REQUIRED',
-          'Sensitive action was rejected by the user in the WebBridge extension UI.',
-        );
-        return;
-      }
-
-      const pending = approvalManager.requestApproval({
-        action: 'browser_click',
-        tabId,
-        origin: readyAccess.origin,
-        url: tabUrl,
-        elementFingerprint,
-        targetDescription: inspection.targetDescription,
-        elementTag: inspection.tag,
-        elementSelector: inspection.selector,
-        ...(inspection.text ? { elementText: inspection.text } : {}),
-        consequences: inspection.consequences,
-      });
-      broadcastApprovalsChanged();
-
-      const msg =
-        consumed.reason === 'expired'
-          ? `Previous approval expired. A new approval request (${pending.id}) is waiting in the WebBridge extension UI.`
-          : `Human approval required in the WebBridge extension UI before clicking ${inspection.targetDescription}. Ask the user to approve request ${pending.id} in the WebBridge sidepanel or popup, then retry.`;
-      sendError(ws, req, 'CONFIRMATION_REQUIRED', msg);
-      return;
-    }
-  }
 
   if (!reply.ok) {
     sendError(
@@ -1031,18 +949,6 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
   }
 });
 
-chrome.tabs?.onRemoved?.addListener((tabId) => {
-  approvalManager.invalidateTab(tabId);
-  broadcastApprovalsChanged();
-});
-
-chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
-  if (changeInfo.url || changeInfo.status === 'loading') {
-    approvalManager.invalidateTab(tabId);
-    broadcastApprovalsChanged();
-  }
-});
-
 chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
   // Security boundary: only accept privileged extension UI messages from extension-origin pages,
   // never from content scripts running in http/https webpages.
@@ -1053,24 +959,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
     sender.url.startsWith(extensionOriginPrefix);
   if (!isTrustedExtensionUi) {
     return false;
-  }
-
-  if (message?.type === 'get_pending_approvals') {
-    sendReply({ ok: true, approvals: approvalManager.listVisible() });
-    return true;
-  }
-
-  if (message?.type === 'decide_pending_approval') {
-    const id = typeof message.id === 'string' ? message.id : '';
-    const decision = message.decision === 'approved' || message.decision === 'rejected' ? message.decision : null;
-    if (!id || !decision) {
-      sendReply({ ok: false, error: 'Invalid approval decision' });
-      return true;
-    }
-    const updated = approvalManager.decide(id, decision);
-    broadcastApprovalsChanged();
-    sendReply({ ok: updated !== null, approval: updated });
-    return true;
   }
 
   if (message?.type === 'get_site_permissions') {

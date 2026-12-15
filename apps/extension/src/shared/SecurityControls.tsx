@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
-  PendingApprovalSummary,
   SitePermissionConfig,
   SitePermissionDecision,
 } from '@webbridge/shared';
 
 export function SecurityControls() {
-  const [approvals, setApprovals] = useState<PendingApprovalSummary[]>([]);
   const [siteConfig, setSiteConfig] = useState<SitePermissionConfig>({
     defaultPolicy: 'allow_explicit_only',
     rules: [],
@@ -14,17 +12,6 @@ export function SecurityControls() {
   const [patternInput, setPatternInput] = useState('');
   const [decisionInput, setDecisionInput] = useState<SitePermissionDecision>('allow');
   const [siteError, setSiteError] = useState<string | null>(null);
-
-  const loadApprovals = useCallback(() => {
-    chrome.runtime.sendMessage(
-      { type: 'get_pending_approvals' },
-      (reply?: { ok: boolean; approvals?: PendingApprovalSummary[] }) => {
-        if (reply?.ok && Array.isArray(reply.approvals)) {
-          setApprovals(reply.approvals);
-        }
-      },
-    );
-  }, []);
 
   const loadSitePermissions = useCallback(() => {
     chrome.runtime.sendMessage(
@@ -38,22 +25,8 @@ export function SecurityControls() {
   }, []);
 
   useEffect(() => {
-    loadApprovals();
     loadSitePermissions();
-    const listener = (message: { type?: string; approvals?: PendingApprovalSummary[] }) => {
-      if (message?.type === 'approvals_changed' && Array.isArray(message.approvals)) {
-        setApprovals(message.approvals);
-      }
-    };
-    chrome.runtime.onMessage.addListener(listener);
-    return () => chrome.runtime.onMessage.removeListener(listener);
-  }, [loadApprovals, loadSitePermissions]);
-
-  const handleDecideApproval = (id: string, decision: 'approved' | 'rejected') => {
-    chrome.runtime.sendMessage({ type: 'decide_pending_approval', id, decision }, () => {
-      loadApprovals();
-    });
-  };
+  }, [loadSitePermissions]);
 
   const handleAddRule = () => {
     setSiteError(null);
@@ -88,66 +61,8 @@ export function SecurityControls() {
     );
   };
 
-  const pendingApprovals = approvals.filter((a) => a.status === 'pending');
-
   return (
     <div style={{ display: 'grid', gap: 12 }}>
-      <section
-        aria-label="Pending Action Approvals"
-        style={{
-          border: pendingApprovals.length > 0 ? '1px solid #d97706' : '1px solid #e5e7eb',
-          borderRadius: 6,
-          padding: 10,
-          background: pendingApprovals.length > 0 ? '#fffbeb' : '#fafafa',
-        }}
-      >
-        <h2 style={{ fontSize: 13, margin: '0 0 6px' }}>
-          Action Approvals ({pendingApprovals.length} pending)
-        </h2>
-        {approvals.length === 0 ? (
-          <p style={{ margin: 0, fontSize: 12, color: '#6b7280' }}>No pending sensitive actions.</p>
-        ) : (
-          <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'grid', gap: 8 }}>
-            {approvals.map((item) => (
-              <li
-                key={item.id}
-                data-testid={`approval-item-${item.id}`}
-                style={{ border: '1px solid #fcd34d', borderRadius: 4, padding: 8, background: '#fff' }}
-              >
-                <div style={{ fontSize: 12, fontWeight: 600 }}>
-                  {item.action} on {item.origin}
-                </div>
-                <div style={{ fontSize: 11, color: '#374151', marginTop: 2 }}>
-                  Target: <code>{item.targetDescription}</code> ({item.elementSelector})
-                </div>
-                <div style={{ fontSize: 11, color: '#92400e', marginTop: 2 }}>
-                  Consequences: {item.consequences.join('; ')}
-                </div>
-                <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2 }}>
-                  Tab #{item.tabId} • Status: {item.status}
-                </div>
-                {item.status === 'pending' && (
-                  <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                    <button
-                      type="button"
-                      onClick={() => handleDecideApproval(item.id, 'approved')}
-                    >
-                      Approve Once
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDecideApproval(item.id, 'rejected')}
-                    >
-                      Reject
-                    </button>
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
       <section
         aria-label="Website Access Permissions"
         style={{ border: '1px solid #e5e7eb', borderRadius: 6, padding: 10 }}

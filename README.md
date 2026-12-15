@@ -78,7 +78,7 @@ Key endpoints:
 - **Scoped Tab Discovery (`browser_get_tabs`)**: Defaults to `scope: "active"` (returns only the active permitted tab without URLs). Explicit `scope: "query"`, `"window"`, or `"all"` must be requested; `includeUrl: true` is opt-in.
 - **Scoped Page Extraction (`browser_get_page`)**: Supports `selector` to extract only the target subtree, excludes CSS-invisible elements (`display: none`, `visibility: hidden`, `opacity: 0`), and when `includeHtml: true`, clones and strips `<script>`, `<style>`, `<noscript>`, `input[type="hidden"]`, `[hidden]`, `[aria-hidden="true"]`, and `value` attributes.
 - **Minimized Screenshots (`browser_screenshot`)**: Supports `selector`, `elementId`, or `clip` to crop images locally inside the extension via `OffscreenCanvas` before WebSocket/MCP transmission. Note: Chrome MV3 `captureVisibleTab` requires temporary activation of a background tab, after which WebBridge restores the previously active tab (including on failure).
-- **Scoped Memory & Identity**: `get_user_profile` omits `displayName` and `professionalBackground` unless `includeIdentity: true`; `get_relevant_context` requires a task scope (`taskCategory`, `categories`, or `query`); `get_style_examples` requires `taskCategory` and is bounded. `ApprovalManager` deletes consumed records immediately and prunes expired/rejected records after retention expiry.
+- **Scoped Memory & Identity**: `get_user_profile` omits `displayName` and `professionalBackground` unless `includeIdentity: true`; `get_relevant_context` requires a task scope (`taskCategory`, `categories`, or `query`); `get_style_examples` requires `taskCategory` and is bounded.
 
 ### Website & Tab Access Permissions
 - **Deny by default**: Unconfigured websites are denied (`PERMISSION_DENIED`) until explicitly allowed in the WebBridge Popup or Sidepanel.
@@ -88,7 +88,7 @@ Key endpoints:
 - **Manifest `host_permissions`**: `<all_urls>` is retained solely because Chrome MV3 `chrome.tabs.captureVisibleTab()` requires `<all_urls>` when invoked from a background service worker; access is still gated by `SitePermissionManager` in the extension background.
 
 ### Out-of-Band Human Approval
-- Sensitive clicks (form submissions, payments/purchases, deletions, sending emails/messages, publishing, account/permission changes) are blocked with `CONFIRMATION_REQUIRED`.
+- Per-action human confirmation is owned by the connected AI/MCP client; WebBridge enforces site permissions, authentication, and `SENSITIVE_FIELD_BLOCKED` on credential/payment inputs.
 - AI clients **cannot** self-authorize via `confirmed: true` or any MCP tool.
 - The user must review the target website, element, and consequences in the WebBridge extension UI and click **Approve Once** (or **Reject**).
 - Approvals are bound to the exact `(action, tabId, origin, elementFingerprint)`, expire after 60 seconds, are single-use, and are invalidated if the tab closes or navigates.
