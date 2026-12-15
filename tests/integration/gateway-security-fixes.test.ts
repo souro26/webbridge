@@ -385,6 +385,7 @@ describe('Gateway security review regression tests', () => {
       loadGatewayConfig({
         NODE_ENV: 'production',
         WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH: 'false',
+        WEBBRIDGE_GATEWAY_PUBLIC_URL: 'https://gateway.example.com',
         WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'prod-secret-key-32-bytes-long!!!!',
       }),
     ).toThrow(/WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS/);
@@ -554,5 +555,119 @@ describe('Gateway security review regression tests', () => {
     expect(unauthCors.headers.get('access-control-allow-credentials')).toBeNull();
     expect(unauthCors.headers.get('access-control-expose-headers')).toContain('Mcp-Session-Id');
     expect(unauthCors.headers.get('access-control-expose-headers')).toContain('MCP-Protocol-Version');
+  });
+
+  it('enforces configurable rate limits on OAuth registration, authorization, token, and pairing while keeping refresh reliable', async () => {
+    const config = loadGatewayConfig({
+      WEBBRIDGE_GATEWAY_PORT: '0',
+      WEBBRIDGE_GATEWAY_DB_PATH: ':memory:',
+      WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'test-rate-limit-secret-32-chars!!',
+      WEBBRIDGE_GATEWAY_OAUTH_REGISTER_RATE_LIMIT_MAX: '2',
+      WEBBRIDGE_GATEWAY_OAUTH_AUTHORIZE_RATE_LIMIT_MAX: '2',
+      WEBBRIDGE_GATEWAY_OAUTH_TOKEN_RATE_LIMIT_MAX: '2',
+      WEBBRIDGE_GATEWAY_PAIRING_RATE_LIMIT_MAX: '2',
+      WEBBRIDGE_GATEWAY_RATE_LIMIT_WINDOW_MS: '60000',
+    });
+
+    const gateway = createGatewayServer({ config });
+    cleanups.push(() => gateway.stop());
+    const info = await gateway.start();
+    const gatewayUrl = info.url;
+
+    // 1. OAuth registration rate limit (max 2)
+    for (let i = 0; i < 2; i++) {
+      const reg = await fetch(`${gatewayUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: `Client ${i}`,
+          redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
+        }),
+      });
+      expect(reg.status).toBe(201);
+    }
+    const regLimited = await fetch(`${gatewayUrl}/oauth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Client 3',
+        redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
+      }),
+    });
+    expect(regLimited.status).toBe(429);
+    expect(regLimited.headers.get('retry-after')).toBeTruthy();
+
+    // 2. Pairing start rate limit (max 2)
+    const { publicKey } = generateKeyPairSync('ed25519', {
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    for (let i = 0; i < 2; i++) {
+      const p = await fetch(`${gatewayUrl}/api/pairing/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: `dev-rl-${i}`, publicKeyPem: publicKey }),
+      });
+      expect(p.status).toBe(201);
+    }
+    const pairingLimited = await fetch(`${gatewayUrl}/api/pairing/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId: 'dev-rl-3', publicKeyPem: publicKey }),
+    });
+    expect(pairingLimited.status).toBe(429);
+
+    // 3. OAuth authorize rate limit (max 2)
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = createHash('sha256').update(verifier, 'utf8').digest('base64url');
+    const regClient = await gateway.oauthService.registerClient({
+      client_name: 'RL Client',
+      redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
+    });
+    const clientId = regClient.client_id as string;
+    const authUrl = `${gatewayUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent('https://claude.ai/api/mcp/auth_callback')}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=s1`;
+    expect((await fetch(authUrl)).status).toBe(200);
+    expect((await fetch(authUrl)).status).toBe(200);
+    expect((await fetch(authUrl)).status).toBe(429);
+
+    // 4. OAuth token exchange rate limit (max 2), while refresh_token remains allowed
+    for (let i = 0; i < 2; i++) {
+      const res = await fetch(`${gatewayUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          code: 'invalid-code',
+          client_id: clientId,
+          redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+          code_verifier: verifier,
+        }),
+      });
+      expect(res.status).toBe(400);
+    }
+    const tokenLimited = await fetch(`${gatewayUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code: 'invalid-code',
+        client_id: clientId,
+        redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+        code_verifier: verifier,
+      }),
+    });
+    expect(tokenLimited.status).toBe(429);
+
+    // Refresh grant is not blocked by authorization_code burst
+    const refreshNotBlocked = await fetch(`${gatewayUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'refresh_token',
+        refresh_token: 'nonexistent-refresh',
+        client_id: clientId,
+      }),
+    });
+    expect(refreshNotBlocked.status).toBe(400);
   });
 });

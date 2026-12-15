@@ -105,11 +105,17 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   private readonly refreshTokens = new Map<string, OAuthRefreshTokenRecord>();
   private readonly revokedJtis = new Map<string, string>();
 
+  private assertOpen(): void {
+    // InMemoryControlPlaneStore remains usable in tests; only SqliteControlPlaneStore guards native DB handle.
+  }
+
   async createPairingRequest(record: PairingRequestRecord): Promise<void> {
+    this.assertOpen();
     this.pairingRequests.set(record.pairingCode, { ...record });
   }
 
   async getPairingRequest(pairingCode: string): Promise<PairingRequestRecord | null> {
+    this.assertOpen();
     const found = this.pairingRequests.get(pairingCode);
     return found ? { ...found } : null;
   }
@@ -119,6 +125,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     approvedByUserId: string,
     consumedAt: string,
   ): Promise<boolean> {
+    this.assertOpen();
     const existing = this.pairingRequests.get(pairingCode);
     if (!existing || existing.consumedAt !== null) return false;
     this.pairingRequests.set(pairingCode, {
@@ -130,21 +137,25 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async upsertPairedDevice(device: PairedDeviceRecord): Promise<void> {
+    this.assertOpen();
     this.devices.set(device.deviceId, { ...device });
   }
 
   async getDevice(deviceId: string): Promise<PairedDeviceRecord | null> {
+    this.assertOpen();
     const found = this.devices.get(deviceId);
     return found ? { ...found } : null;
   }
 
   async listDevicesByUser(userId: string): Promise<PairedDeviceRecord[]> {
+    this.assertOpen();
     return Array.from(this.devices.values())
       .filter((d) => d.userId === userId)
       .map((d) => ({ ...d }));
   }
 
   async revokeDevice(deviceId: string, userId: string, revokedAt: string): Promise<boolean> {
+    this.assertOpen();
     const existing = this.devices.get(deviceId);
     if (!existing || existing.userId !== userId) return false;
     this.devices.set(deviceId, { ...existing, revokedAt });
@@ -152,6 +163,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async saveOAuthClient(client: OAuthClientRecord): Promise<void> {
+    this.assertOpen();
     this.oauthClients.set(client.clientId, {
       ...client,
       redirectUris: [...client.redirectUris],
@@ -161,6 +173,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async getOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    this.assertOpen();
     const found = this.oauthClients.get(clientId);
     return found
       ? {
@@ -173,10 +186,12 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async saveAuthCode(record: OAuthAuthCodeRecord): Promise<void> {
+    this.assertOpen();
     this.authCodes.set(record.codeHash, { ...record });
   }
 
   async consumeAuthCode(codeHash: string, usedAt: string): Promise<OAuthAuthCodeRecord | null> {
+    this.assertOpen();
     const existing = this.authCodes.get(codeHash);
     if (!existing || existing.usedAt !== null) return null;
     this.authCodes.set(codeHash, { ...existing, usedAt });
@@ -184,15 +199,18 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async saveRefreshToken(record: OAuthRefreshTokenRecord): Promise<void> {
+    this.assertOpen();
     this.refreshTokens.set(record.tokenHash, { ...record });
   }
 
   async getRefreshToken(tokenHash: string): Promise<OAuthRefreshTokenRecord | null> {
+    this.assertOpen();
     const found = this.refreshTokens.get(tokenHash);
     return found ? { ...found } : null;
   }
 
   async markRefreshTokenRotated(tokenHash: string, rotatedAt: string): Promise<boolean> {
+    this.assertOpen();
     const existing = this.refreshTokens.get(tokenHash);
     if (!existing || existing.rotatedAt !== null || existing.revokedAt !== null) return false;
     this.refreshTokens.set(tokenHash, { ...existing, rotatedAt });
@@ -200,6 +218,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeRefreshTokenFamily(familyId: string, revokedAt: string): Promise<void> {
+    this.assertOpen();
     for (const [hash, record] of this.refreshTokens.entries()) {
       if (record.familyId === familyId && record.revokedAt === null) {
         this.refreshTokens.set(hash, { ...record, revokedAt });
@@ -208,6 +227,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeRefreshToken(tokenHash: string, revokedAt: string): Promise<void> {
+    this.assertOpen();
     const existing = this.refreshTokens.get(tokenHash);
     if (existing && existing.revokedAt === null) {
       this.refreshTokens.set(tokenHash, { ...existing, revokedAt });
@@ -215,10 +235,12 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeAccessToken(jti: string, expiresAt: string): Promise<void> {
+    this.assertOpen();
     this.revokedJtis.set(jti, expiresAt);
   }
 
   async isAccessTokenRevoked(jti: string): Promise<boolean> {
+    this.assertOpen();
     return this.revokedJtis.has(jti);
   }
 
@@ -233,15 +255,24 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
  */
 export class SqliteControlPlaneStore implements ControlPlaneStore {
   private readonly db: Database.Database;
+  private closed = false;
+  private closingPromise: Promise<void> | null = null;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new Database(dbPath);
+    this.db.pragma('busy_timeout = 5000');
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
     this.migrate();
+  }
+
+  private assertOpen(): void {
+    if (this.closed || !this.db.open) {
+      throw new Error('SqliteControlPlaneStore is closed');
+    }
   }
 
   private migrate(): void {
@@ -313,6 +344,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async createPairingRequest(record: PairingRequestRecord): Promise<void> {
+    this.assertOpen();
     this.db
       .prepare(
         `INSERT INTO pairing_requests (
@@ -332,6 +364,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async getPairingRequest(pairingCode: string): Promise<PairingRequestRecord | null> {
+    this.assertOpen();
     const row = this.db
       .prepare('SELECT * FROM pairing_requests WHERE pairing_code = ?')
       .get(pairingCode) as Record<string, string | null> | undefined;
@@ -353,6 +386,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
     approvedByUserId: string,
     consumedAt: string,
   ): Promise<boolean> {
+    this.assertOpen();
     const result = this.db
       .prepare(
         `UPDATE pairing_requests
@@ -364,6 +398,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async upsertPairedDevice(device: PairedDeviceRecord): Promise<void> {
+    this.assertOpen();
     this.db
       .prepare(
         `INSERT INTO paired_devices (device_id, user_id, public_key_pem, device_name, paired_at, revoked_at)
@@ -386,6 +421,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async getDevice(deviceId: string): Promise<PairedDeviceRecord | null> {
+    this.assertOpen();
     const row = this.db
       .prepare('SELECT * FROM paired_devices WHERE device_id = ?')
       .get(deviceId) as Record<string, string | null> | undefined;
@@ -401,6 +437,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async listDevicesByUser(userId: string): Promise<PairedDeviceRecord[]> {
+    this.assertOpen();
     const rows = this.db
       .prepare('SELECT * FROM paired_devices WHERE user_id = ? ORDER BY paired_at DESC')
       .all(userId) as Array<Record<string, string | null>>;
@@ -415,6 +452,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeDevice(deviceId: string, userId: string, revokedAt: string): Promise<boolean> {
+    this.assertOpen();
     const result = this.db
       .prepare('UPDATE paired_devices SET revoked_at = ? WHERE device_id = ? AND user_id = ?')
       .run(revokedAt, deviceId, userId);
@@ -422,6 +460,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async saveOAuthClient(client: OAuthClientRecord): Promise<void> {
+    this.assertOpen();
     this.db
       .prepare(
         `INSERT INTO oauth_clients (
@@ -442,6 +481,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async getOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    this.assertOpen();
     const row = this.db
       .prepare('SELECT * FROM oauth_clients WHERE client_id = ?')
       .get(clientId) as Record<string, string | null> | undefined;
@@ -459,6 +499,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async saveAuthCode(record: OAuthAuthCodeRecord): Promise<void> {
+    this.assertOpen();
     this.db
       .prepare(
         `INSERT INTO oauth_auth_codes (
@@ -481,6 +522,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async consumeAuthCode(codeHash: string, usedAt: string): Promise<OAuthAuthCodeRecord | null> {
+    this.assertOpen();
     const txn = this.db.transaction(() => {
       const row = this.db
         .prepare('SELECT * FROM oauth_auth_codes WHERE code_hash = ? AND used_at IS NULL')
@@ -506,6 +548,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async saveRefreshToken(record: OAuthRefreshTokenRecord): Promise<void> {
+    this.assertOpen();
     this.db
       .prepare(
         `INSERT INTO oauth_refresh_tokens (
@@ -528,6 +571,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async getRefreshToken(tokenHash: string): Promise<OAuthRefreshTokenRecord | null> {
+    this.assertOpen();
     const row = this.db
       .prepare('SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?')
       .get(tokenHash) as Record<string, string | null> | undefined;
@@ -547,6 +591,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async markRefreshTokenRotated(tokenHash: string, rotatedAt: string): Promise<boolean> {
+    this.assertOpen();
     const result = this.db
       .prepare(
         `UPDATE oauth_refresh_tokens
@@ -558,6 +603,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeRefreshTokenFamily(familyId: string, revokedAt: string): Promise<void> {
+    this.assertOpen();
     this.db
       .prepare(
         'UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL',
@@ -566,6 +612,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeRefreshToken(tokenHash: string, revokedAt: string): Promise<void> {
+    this.assertOpen();
     this.db
       .prepare(
         'UPDATE oauth_refresh_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL',
@@ -574,6 +621,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeAccessToken(jti: string, expiresAt: string): Promise<void> {
+    this.assertOpen();
     this.db
       .prepare(
         'INSERT OR REPLACE INTO revoked_access_tokens (jti, expires_at) VALUES (?, ?)',
@@ -582,6 +630,7 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async isAccessTokenRevoked(jti: string): Promise<boolean> {
+    this.assertOpen();
     const row = this.db
       .prepare('SELECT 1 FROM revoked_access_tokens WHERE jti = ?')
       .get(jti);
@@ -589,6 +638,14 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
   }
 
   async close(): Promise<void> {
-    this.db.close();
+    if (this.closed) return;
+    if (this.closingPromise) return this.closingPromise;
+    this.closingPromise = (async () => {
+      this.closed = true;
+      if (this.db.open) {
+        this.db.close();
+      }
+    })();
+    return this.closingPromise;
   }
 }

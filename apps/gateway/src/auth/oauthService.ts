@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { ControlPlaneStore, OAuthClientRecord } from '../store/controlPlaneStore.js';
 
-export const SUPPORTED_SCOPES = ['mcp:tools', 'mcp:devices'] as const;
+export const SUPPORTED_SCOPES = ['mcp:tools', 'mcp:devices', 'offline_access'] as const;
 
 export function hasRequiredScope(grantedScope: string, requiredScope: string): boolean {
   if (!grantedScope || typeof grantedScope !== 'string') return false;
@@ -46,12 +46,16 @@ export interface RegisterClientInput {
   token_endpoint_auth_method?: unknown;
 }
 
+export type ClientMetadataFetcher = (clientIdUrl: string) => Promise<unknown>;
+
 export interface OAuthServiceOptions {
   publicBaseUrl: string;
   tokenSigningSecret: string;
   accessTokenTtlSec: number;
   refreshTokenTtlSec: number;
   authCodeTtlSec: number;
+  cimdCacheTtlMs?: number;
+  fetchClientMetadata?: ClientMetadataFetcher;
   now?: () => number;
 }
 
@@ -95,8 +99,86 @@ export function isValidRedirectUri(rawUri: string): boolean {
   return false;
 }
 
+export function isCimdClientId(clientId: string): boolean {
+  if (!clientId || clientId.includes('#') || clientId.includes('*')) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(clientId);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === 'https:' &&
+    parsed.hostname.length > 0 &&
+    parsed.username === '' &&
+    parsed.password === '' &&
+    parsed.pathname.length > 1
+  );
+}
+
+function isDisallowedCimdHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '::1' ||
+    host === '::' ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd')
+  ) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function defaultFetchClientMetadata(clientIdUrl: string): Promise<unknown> {
+  const parsed = new URL(clientIdUrl);
+  if (isDisallowedCimdHost(parsed.hostname)) {
+    throw new OAuthError('invalid_client', 'CIMD host is not permitted');
+  }
+  const response = await fetch(clientIdUrl, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(5_000),
+  });
+  if (!response.ok) {
+    throw new OAuthError('invalid_client', `Failed to fetch CIMD metadata (${response.status})`);
+  }
+  const text = await response.text();
+  if (Buffer.byteLength(text, 'utf8') > 64 * 1024) {
+    throw new OAuthError('invalid_client', 'CIMD metadata document exceeds maximum size');
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new OAuthError('invalid_client', 'CIMD metadata document is not valid JSON');
+  }
+}
+
 export class OAuthService {
   private readonly now: () => number;
+  private readonly cimdCacheTtlMs: number;
+  private readonly fetchClientMetadata: ClientMetadataFetcher;
+  private readonly cimdCache = new Map<string, { record: OAuthClientRecord; expiresAtMs: number }>();
   public readonly mcpResourceUrl: string;
 
   constructor(
@@ -104,6 +186,8 @@ export class OAuthService {
     private readonly options: OAuthServiceOptions,
   ) {
     this.now = options.now ?? (() => Date.now());
+    this.cimdCacheTtlMs = options.cimdCacheTtlMs ?? 5 * 60 * 1000;
+    this.fetchClientMetadata = options.fetchClientMetadata ?? defaultFetchClientMetadata;
     this.mcpResourceUrl = `${options.publicBaseUrl}/mcp`;
   }
 
@@ -128,6 +212,7 @@ export class OAuthService {
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      client_id_metadata_document_supported: true,
       scopes_supported: [...SUPPORTED_SCOPES],
     };
   }
@@ -207,10 +292,7 @@ export class OAuthService {
       throw new OAuthError('invalid_request', 'client_id is required');
     }
 
-    const client = await this.store.getOAuthClient(params.clientId);
-    if (!client) {
-      throw new OAuthError('invalid_client', 'Unknown client_id');
-    }
+    const client = await this.resolveClient(params.clientId, 400);
 
     if (!params.redirectUri || !client.redirectUris.includes(params.redirectUri)) {
       throw new OAuthError('invalid_request', 'redirect_uri does not match registered URIs');
@@ -449,14 +531,116 @@ export class OAuthService {
     return verified;
   }
 
+  private async resolveClient(clientId: string, errorStatus = 401): Promise<OAuthClientRecord> {
+    const stored = await this.store.getOAuthClient(clientId);
+    if (stored) {
+      return stored;
+    }
+    if (!isCimdClientId(clientId)) {
+      throw new OAuthError('invalid_client', 'Unknown client_id', errorStatus);
+    }
+
+    const cached = this.cimdCache.get(clientId);
+    if (cached && this.now() < cached.expiresAtMs) {
+      return cached.record;
+    }
+
+    let rawDoc: unknown;
+    try {
+      rawDoc = await this.fetchClientMetadata(clientId);
+    } catch (err) {
+      if (err instanceof OAuthError) {
+        throw new OAuthError(err.errorCode, err.message, errorStatus);
+      }
+      throw new OAuthError('invalid_client', 'Failed to resolve CIMD client metadata', errorStatus);
+    }
+
+    const record = this.validateCimdDocument(clientId, rawDoc, errorStatus);
+    if (this.cimdCache.size >= 500) {
+      const oldest = this.cimdCache.keys().next().value;
+      if (oldest !== undefined) this.cimdCache.delete(oldest);
+    }
+    this.cimdCache.set(clientId, {
+      record,
+      expiresAtMs: this.now() + this.cimdCacheTtlMs,
+    });
+    return record;
+  }
+
+  private validateCimdDocument(
+    expectedClientId: string,
+    rawDoc: unknown,
+    errorStatus: number,
+  ): OAuthClientRecord {
+    if (!rawDoc || typeof rawDoc !== 'object' || Array.isArray(rawDoc)) {
+      throw new OAuthError('invalid_client', 'CIMD metadata must be a JSON object', errorStatus);
+    }
+    const doc = rawDoc as Record<string, unknown>;
+    if (doc.client_id !== expectedClientId) {
+      throw new OAuthError('invalid_client', 'CIMD client_id does not match URL', errorStatus);
+    }
+    if (!Array.isArray(doc.redirect_uris) || doc.redirect_uris.length === 0) {
+      throw new OAuthError('invalid_client', 'CIMD redirect_uris must be a non-empty array', errorStatus);
+    }
+    const redirectUris: string[] = [];
+    for (const uri of doc.redirect_uris) {
+      if (typeof uri !== 'string' || !isValidRedirectUri(uri) || !uri.startsWith('https://')) {
+        throw new OAuthError(
+          'invalid_client',
+          'CIMD redirect_uris must be valid https:// URIs without fragments or wildcards',
+          errorStatus,
+        );
+      }
+      redirectUris.push(uri);
+    }
+
+    const authMethod = doc.token_endpoint_auth_method ?? 'none';
+    if (authMethod !== 'none') {
+      throw new OAuthError(
+        'invalid_client',
+        'CIMD clients currently only support token_endpoint_auth_method="none"',
+        errorStatus,
+      );
+    }
+
+    if (
+      doc.grant_types !== undefined &&
+      (!Array.isArray(doc.grant_types) || !doc.grant_types.includes('authorization_code'))
+    ) {
+      throw new OAuthError('invalid_client', 'CIMD grant_types must include authorization_code', errorStatus);
+    }
+    if (
+      doc.response_types !== undefined &&
+      (!Array.isArray(doc.response_types) || !doc.response_types.includes('code'))
+    ) {
+      throw new OAuthError('invalid_client', 'CIMD response_types must include code', errorStatus);
+    }
+
+    const fallbackName = new URL(expectedClientId).hostname;
+    const clientName =
+      typeof doc.client_name === 'string' && doc.client_name.trim().length > 0
+        ? doc.client_name.trim().slice(0, 128)
+        : fallbackName;
+
+    return {
+      clientId: expectedClientId,
+      clientSecretHash: null,
+      clientName,
+      redirectUris,
+      grantTypes: Array.isArray(doc.grant_types)
+        ? doc.grant_types.filter((g): g is string => typeof g === 'string')
+        : ['authorization_code', 'refresh_token'],
+      responseTypes: ['code'],
+      tokenEndpointAuthMethod: 'none',
+      createdAt: new Date(this.now()).toISOString(),
+    };
+  }
+
   private async authenticateClient(
     clientId: string,
     clientSecret?: string,
   ): Promise<OAuthClientRecord> {
-    const client = await this.store.getOAuthClient(clientId);
-    if (!client) {
-      throw new OAuthError('invalid_client', 'Unknown client_id', 401);
-    }
+    const client = await this.resolveClient(clientId, 401);
     if (client.tokenEndpointAuthMethod === 'client_secret_post') {
       if (!clientSecret || !client.clientSecretHash) {
         throw new OAuthError('invalid_client', 'Client secret required', 401);

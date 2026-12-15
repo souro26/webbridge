@@ -169,6 +169,44 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
   const rateLimiter =
     deps.rateLimiter ??
     new SlidingWindowRateLimiter(config.rateLimitMaxRequests, config.rateLimitWindowMs);
+  const oauthRegisterLimiter = new SlidingWindowRateLimiter(
+    config.oauthRegisterRateLimitMax,
+    config.rateLimitWindowMs,
+  );
+  const oauthAuthorizeLimiter = new SlidingWindowRateLimiter(
+    config.oauthAuthorizeRateLimitMax,
+    config.rateLimitWindowMs,
+  );
+  const oauthTokenLimiter = new SlidingWindowRateLimiter(
+    config.oauthTokenRateLimitMax,
+    config.rateLimitWindowMs,
+  );
+  const oauthRefreshLimiter = new SlidingWindowRateLimiter(
+    Math.max(config.oauthTokenRateLimitMax * 2, 240),
+    config.rateLimitWindowMs,
+  );
+  const pairingLimiter = new SlidingWindowRateLimiter(
+    config.pairingRateLimitMax,
+    config.rateLimitWindowMs,
+  );
+  const pairingPollLimiter = new SlidingWindowRateLimiter(
+    Math.max(config.pairingRateLimitMax * 4, 120),
+    config.rateLimitWindowMs,
+  );
+
+  function checkRateLimit(limiter: RateLimiter, key: string, res: ServerResponse, message: string): boolean {
+    const result = limiter.consume(key);
+    if (!result.allowed) {
+      writeJson(
+        res,
+        429,
+        { error: 'rate_limit_exceeded', message },
+        { 'Retry-After': String(result.retryAfterSec) },
+      );
+      return false;
+    }
+    return true;
+  }
 
   const oauthService = new OAuthService(store, {
     publicBaseUrl: config.publicBaseUrl,
@@ -240,6 +278,8 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
     const pathname = url.pathname;
     const method = req.method ?? 'GET';
 
+    const remoteIp = req.socket.remoteAddress ?? 'unknown';
+
     try {
       // 1. Health & Discovery Metadata
       if (method === 'GET' && pathname === '/health') {
@@ -270,6 +310,9 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
 
       // 2. OAuth 2.1 Dynamic Client Registration
       if (method === 'POST' && pathname === '/oauth/register') {
+        if (!checkRateLimit(oauthRegisterLimiter, `register:ip:${remoteIp}`, res, 'OAuth registration rate limit exceeded')) {
+          return;
+        }
         const body = (await readJsonBody(req, config.maxHttpBodyBytes)) as Record<string, unknown>;
         const registered = await oauthService.registerClient(body ?? {});
         writeJson(res, 201, registered);
@@ -278,9 +321,19 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
 
       // 3. OAuth 2.1 Authorization Endpoint (GET consent UI)
       if (method === 'GET' && pathname === '/oauth/authorize') {
+        if (!checkRateLimit(oauthAuthorizeLimiter, `authz:ip:${remoteIp}`, res, 'OAuth authorization rate limit exceeded')) {
+          return;
+        }
+        const clientIdParam = url.searchParams.get('client_id') ?? undefined;
+        if (
+          clientIdParam &&
+          !checkRateLimit(oauthAuthorizeLimiter, `authz:client:${clientIdParam}`, res, 'OAuth client authorization rate limit exceeded')
+        ) {
+          return;
+        }
         const validated = await oauthService.validateAuthorizationRequest({
           responseType: url.searchParams.get('response_type') ?? undefined,
-          clientId: url.searchParams.get('client_id') ?? undefined,
+          clientId: clientIdParam,
           redirectUri: url.searchParams.get('redirect_uri') ?? undefined,
           codeChallenge: url.searchParams.get('code_challenge') ?? undefined,
           codeChallengeMethod: url.searchParams.get('code_challenge_method') ?? undefined,
@@ -351,7 +404,16 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
 
       // 4. OAuth 2.1 Authorization Endpoint (POST consent)
       if (method === 'POST' && pathname === '/oauth/authorize') {
+        if (!checkRateLimit(oauthAuthorizeLimiter, `authz:ip:${remoteIp}`, res, 'OAuth authorization rate limit exceeded')) {
+          return;
+        }
         const fields = await readFormOrJsonBody(req, config.maxHttpBodyBytes);
+        if (
+          fields.client_id &&
+          !checkRateLimit(oauthAuthorizeLimiter, `authz:client:${fields.client_id}`, res, 'OAuth client authorization rate limit exceeded')
+        ) {
+          return;
+        }
         const cookies = parseCookies(req);
         if (
           !fields.csrf_token ||
@@ -389,6 +451,9 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
           writeJson(res, 401, { error: 'access_denied', error_description: 'User authentication failed' });
           return;
         }
+        if (!checkRateLimit(oauthAuthorizeLimiter, `authz:user:${user.userId}`, res, 'User authorization rate limit exceeded')) {
+          return;
+        }
 
         const deviceId = fields.deviceId?.trim() ?? '';
         const code = await oauthService.issueAuthorizationCode({
@@ -412,6 +477,35 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
       if (method === 'POST' && pathname === '/oauth/token') {
         const fields = await readFormOrJsonBody(req, config.maxHttpBodyBytes);
         const grantType = fields.grant_type;
+        if (grantType === 'refresh_token') {
+          if (
+            !checkRateLimit(
+              oauthRefreshLimiter,
+              `refresh:${fields.client_id ?? 'unknown'}:${remoteIp}`,
+              res,
+              'OAuth token refresh rate limit exceeded',
+            )
+          ) {
+            return;
+          }
+          const tokens = await oauthService.refreshAccessToken({
+            refreshToken: fields.refresh_token,
+            clientId: fields.client_id,
+            clientSecret: fields.client_secret,
+            resource: fields.resource,
+          });
+          writeJson(res, 200, tokens);
+          return;
+        }
+        if (!checkRateLimit(oauthTokenLimiter, `token:ip:${remoteIp}`, res, 'OAuth token rate limit exceeded')) {
+          return;
+        }
+        if (
+          fields.client_id &&
+          !checkRateLimit(oauthTokenLimiter, `token:client:${fields.client_id}`, res, 'OAuth client token rate limit exceeded')
+        ) {
+          return;
+        }
         if (grantType === 'authorization_code') {
           const tokens = await oauthService.exchangeAuthorizationCode({
             code: fields.code,
@@ -419,16 +513,6 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
             clientSecret: fields.client_secret,
             redirectUri: fields.redirect_uri,
             codeVerifier: fields.code_verifier,
-            resource: fields.resource,
-          });
-          writeJson(res, 200, tokens);
-          return;
-        }
-        if (grantType === 'refresh_token') {
-          const tokens = await oauthService.refreshAccessToken({
-            refreshToken: fields.refresh_token,
-            clientId: fields.client_id,
-            clientSecret: fields.client_secret,
             resource: fields.resource,
           });
           writeJson(res, 200, tokens);
@@ -452,9 +536,19 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
 
       // 7. Device Pairing Endpoints
       if (method === 'POST' && pathname === '/api/pairing/start') {
+        if (!checkRateLimit(pairingLimiter, `pairing_start:ip:${remoteIp}`, res, 'Device pairing rate limit exceeded')) {
+          return;
+        }
         const body = (await readJsonBody(req, config.maxHttpBodyBytes)) as Record<string, unknown>;
+        const deviceId = String(body?.deviceId ?? '');
+        if (
+          deviceId &&
+          !checkRateLimit(pairingLimiter, `pairing_start:device:${deviceId}`, res, 'Device pairing rate limit exceeded')
+        ) {
+          return;
+        }
         const result = await pairingService.startPairing({
-          deviceId: String(body?.deviceId ?? ''),
+          deviceId,
           publicKeyPem: String(body?.publicKeyPem ?? ''),
           ...(typeof body?.deviceName === 'string' ? { deviceName: body.deviceName } : {}),
         });
@@ -466,10 +560,20 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
       }
 
       if (method === 'POST' && pathname === '/api/pairing/poll') {
+        if (!checkRateLimit(pairingPollLimiter, `pairing_poll:ip:${remoteIp}`, res, 'Pairing poll rate limit exceeded')) {
+          return;
+        }
         const body = (await readJsonBody(req, config.maxHttpBodyBytes)) as Record<string, unknown>;
+        const deviceId = String(body?.deviceId ?? '');
+        if (
+          deviceId &&
+          !checkRateLimit(pairingPollLimiter, `pairing_poll:device:${deviceId}`, res, 'Pairing poll rate limit exceeded')
+        ) {
+          return;
+        }
         const status = await pairingService.getPairingStatus(
           String(body?.pairingCode ?? ''),
-          String(body?.deviceId ?? ''),
+          deviceId,
         );
         writeJson(res, 200, status);
         return;
@@ -513,9 +617,15 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
       }
 
       if (method === 'POST' && pathname === '/api/pairing/approve') {
+        if (!checkRateLimit(pairingLimiter, `pairing_approve:ip:${remoteIp}`, res, 'Pairing approval rate limit exceeded')) {
+          return;
+        }
         const user = await identityProvider.authenticateRequest(req);
         if (!user) {
           writeJson(res, 401, { error: 'unauthorized', message: 'User authentication required' });
+          return;
+        }
+        if (!checkRateLimit(pairingLimiter, `pairing_approve:user:${user.userId}`, res, 'User pairing approval rate limit exceeded')) {
           return;
         }
         if (!validateSameOriginRequest(req, gatewayOrigin)) {
@@ -642,15 +752,7 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
           return;
         }
 
-        const remoteIp = req.socket.remoteAddress ?? 'unknown';
-        const ipLimit = rateLimiter.consume(`ip:${remoteIp}`);
-        if (!ipLimit.allowed) {
-          writeJson(
-            res,
-            429,
-            { error: 'rate_limit_exceeded', message: 'IP rate limit exceeded' },
-            { 'Retry-After': String(ipLimit.retryAfterSec) },
-          );
+        if (!checkRateLimit(rateLimiter, `ip:${remoteIp}`, res, 'IP rate limit exceeded')) {
           return;
         }
 

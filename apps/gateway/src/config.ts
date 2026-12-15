@@ -29,6 +29,10 @@ export interface GatewayConfig {
   authCodeTtlSec: number;
   rateLimitMaxRequests: number;
   rateLimitWindowMs: number;
+  oauthRegisterRateLimitMax: number;
+  oauthAuthorizeRateLimitMax: number;
+  oauthTokenRateLimitMax: number;
+  pairingRateLimitMax: number;
 }
 
 export function getDefaultGatewayDbPath(): string {
@@ -74,11 +78,36 @@ export function normalizeOrigin(raw: string): string {
 export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const host = env.WEBBRIDGE_GATEWAY_HOST?.trim() || '127.0.0.1';
   const port = parsePort(env.WEBBRIDGE_GATEWAY_PORT, 8787);
-  const publicBaseUrl = (
-    env.WEBBRIDGE_GATEWAY_PUBLIC_URL?.trim() || `http://${host}:${port}`
-  ).replace(/\/+$/, '');
-
   const isProd = env.NODE_ENV === 'production';
+  const rawPublicUrl = env.WEBBRIDGE_GATEWAY_PUBLIC_URL?.trim();
+  const publicBaseUrl = (rawPublicUrl || `http://${host}:${port}`).replace(/\/+$/, '');
+
+  let parsedPublicUrl: URL;
+  try {
+    parsedPublicUrl = new URL(publicBaseUrl);
+  } catch {
+    throw new Error(`CONFIGURATION_ERROR: Malformed WEBBRIDGE_GATEWAY_PUBLIC_URL "${publicBaseUrl}"`);
+  }
+  if (parsedPublicUrl.username !== '' || parsedPublicUrl.password !== '') {
+    throw new Error('CONFIGURATION_ERROR: WEBBRIDGE_GATEWAY_PUBLIC_URL must not contain credentials');
+  }
+  if (isProd) {
+    if (!rawPublicUrl) {
+      throw new Error(
+        'CONFIGURATION_ERROR: WEBBRIDGE_GATEWAY_PUBLIC_URL is required in production',
+      );
+    }
+    if (parsedPublicUrl.protocol !== 'https:') {
+      throw new Error(
+        'SECURITY_ERROR: WEBBRIDGE_GATEWAY_PUBLIC_URL must use https:// in production',
+      );
+    }
+  } else if (parsedPublicUrl.protocol !== 'http:' && parsedPublicUrl.protocol !== 'https:') {
+    throw new Error(
+      'CONFIGURATION_ERROR: WEBBRIDGE_GATEWAY_PUBLIC_URL must use http:// or https://',
+    );
+  }
+
   const allowLocalDevAuth =
     env.WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH === 'true' ||
     (!isProd && env.WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH !== 'false');
@@ -148,5 +177,15 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
     authCodeTtlSec: parsePositiveInt(env.WEBBRIDGE_GATEWAY_AUTH_CODE_TTL_SEC, 120),
     rateLimitMaxRequests: parsePositiveInt(env.WEBBRIDGE_GATEWAY_RATE_LIMIT_MAX, 120),
     rateLimitWindowMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_RATE_LIMIT_WINDOW_MS, 60_000),
+    oauthRegisterRateLimitMax: parsePositiveInt(
+      env.WEBBRIDGE_GATEWAY_OAUTH_REGISTER_RATE_LIMIT_MAX,
+      20,
+    ),
+    oauthAuthorizeRateLimitMax: parsePositiveInt(
+      env.WEBBRIDGE_GATEWAY_OAUTH_AUTHORIZE_RATE_LIMIT_MAX,
+      60,
+    ),
+    oauthTokenRateLimitMax: parsePositiveInt(env.WEBBRIDGE_GATEWAY_OAUTH_TOKEN_RATE_LIMIT_MAX, 120),
+    pairingRateLimitMax: parsePositiveInt(env.WEBBRIDGE_GATEWAY_PAIRING_RATE_LIMIT_MAX, 30),
   };
 }

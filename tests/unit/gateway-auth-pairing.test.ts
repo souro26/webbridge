@@ -1,14 +1,21 @@
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  hasRequiredScope,
   InMemoryControlPlaneStore,
+  isCimdClientId,
   isValidRedirectUri,
+  loadGatewayConfig,
   LocalDevIdentityProvider,
   LocalInProcessBroker,
   OAuthError,
   OAuthService,
   PairingService,
   SlidingWindowRateLimiter,
+  SqliteControlPlaneStore,
 } from '@webbridge/gateway';
 
 function pkcePair(): { verifier: string; challenge: string } {
@@ -217,5 +224,206 @@ describe('Gateway OAuth 2.1, PKCE, pairing, and rate limiting', () => {
     expect(limiter.consume('user:2').allowed).toBe(true);
     clock += 60_001;
     expect(limiter.consume('user:1').allowed).toBe(true);
+  });
+
+  it('supports offline_access scope and CIMD clients while rejecting malformed metadata', async () => {
+    let clock = 1_000_000_000;
+    const store = new InMemoryControlPlaneStore();
+    const broker = new LocalInProcessBroker();
+    const pairing = new PairingService(store, broker, 60_000, () => clock);
+
+    const cimdClientId = 'https://claude.ai/oauth/client-metadata.json';
+    const cimdRedirectUri = 'https://claude.ai/api/mcp/auth_callback';
+    const metadataMap = new Map<string, unknown>([
+      [
+        cimdClientId,
+        {
+          client_id: cimdClientId,
+          client_name: 'Claude Web',
+          redirect_uris: [cimdRedirectUri],
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        },
+      ],
+      [
+        'https://bad-mismatch.example/client.json',
+        {
+          client_id: 'https://other.example/client.json',
+          redirect_uris: ['https://bad-mismatch.example/cb'],
+        },
+      ],
+      [
+        'https://bad-http-cb.example/client.json',
+        {
+          client_id: 'https://bad-http-cb.example/client.json',
+          redirect_uris: ['http://evil.example/cb'],
+        },
+      ],
+      [
+        'https://bad-auth.example/client.json',
+        {
+          client_id: 'https://bad-auth.example/client.json',
+          redirect_uris: ['https://bad-auth.example/cb'],
+          token_endpoint_auth_method: 'client_secret_post',
+        },
+      ],
+    ]);
+
+    const oauth = new OAuthService(store, {
+      publicBaseUrl: 'https://gateway.example.com',
+      tokenSigningSecret: 'test-signing-secret-32-bytes-long!!',
+      accessTokenTtlSec: 900,
+      refreshTokenTtlSec: 3600,
+      authCodeTtlSec: 120,
+      fetchClientMetadata: async (url) => {
+        if (!metadataMap.has(url)) throw new Error('404');
+        return metadataMap.get(url);
+      },
+      now: () => clock,
+    });
+
+    expect(oauth.getAuthorizationServerMetadata().client_id_metadata_document_supported).toBe(true);
+    expect(isCimdClientId(cimdClientId)).toBe(true);
+    expect(isCimdClientId('http://claude.ai/client.json')).toBe(false);
+    expect(isCimdClientId('https://claude.ai/')).toBe(false);
+
+    const { publicKey } = generateKeyPairSync('ed25519', {
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const started = await pairing.startPairing({ deviceId: 'dev-cimd', publicKeyPem: publicKey });
+    await pairing.approvePairing(started.pairingCode, 'user-cimd');
+
+    const { verifier, challenge } = pkcePair();
+    const validated = await oauth.validateAuthorizationRequest({
+      responseType: 'code',
+      clientId: cimdClientId,
+      redirectUri: cimdRedirectUri,
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      state: 'state-cimd',
+      scope: 'mcp:tools offline_access',
+      resource: 'https://gateway.example.com/mcp',
+    });
+    expect(validated.scope).toBe('mcp:tools offline_access');
+
+    const code = await oauth.issueAuthorizationCode({
+      clientId: cimdClientId,
+      userId: 'user-cimd',
+      deviceId: 'dev-cimd',
+      redirectUri: validated.redirectUri,
+      codeChallenge: validated.codeChallenge,
+      resource: validated.resource,
+      scope: validated.scope,
+    });
+
+    const tokens = await oauth.exchangeAuthorizationCode({
+      code,
+      clientId: cimdClientId,
+      redirectUri: cimdRedirectUri,
+      codeVerifier: verifier,
+      resource: 'https://gateway.example.com/mcp',
+    });
+    expect(tokens.scope).toBe('mcp:tools offline_access');
+
+    const verified = await oauth.verifyAccessToken(tokens.access_token);
+    expect(hasRequiredScope(verified.scope, 'mcp:tools')).toBe(true);
+    expect(hasRequiredScope('offline_access', 'mcp:tools')).toBe(false);
+
+    const rotated = await oauth.refreshAccessToken({
+      refreshToken: tokens.refresh_token,
+      clientId: cimdClientId,
+      resource: 'https://gateway.example.com/mcp',
+    });
+    expect(rotated.scope).toBe('mcp:tools offline_access');
+
+    // Malformed / mismatched CIMD metadata rejections
+    for (const badClientId of [
+      'https://bad-mismatch.example/client.json',
+      'https://bad-http-cb.example/client.json',
+      'https://bad-auth.example/client.json',
+      'https://127.0.0.1/client.json',
+    ]) {
+      await expect(
+        oauth.validateAuthorizationRequest({
+          responseType: 'code',
+          clientId: badClientId,
+          redirectUri: 'https://claude.ai/api/mcp/auth_callback',
+          codeChallenge: challenge,
+          codeChallengeMethod: 'S256',
+          state: 'state-bad',
+        }),
+      ).rejects.toBeInstanceOf(OAuthError);
+    }
+  });
+
+  it('requires https public URL and explicit secrets/origins in production config', () => {
+    const devCfg = loadGatewayConfig({ NODE_ENV: 'development' });
+    expect(devCfg.publicBaseUrl).toBe('http://127.0.0.1:8787');
+
+    expect(() =>
+      loadGatewayConfig({
+        NODE_ENV: 'production',
+        WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH: 'false',
+        WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'prod-secret-at-least-32-chars-long',
+        WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS: 'https://claude.ai',
+      }),
+    ).toThrow(/WEBBRIDGE_GATEWAY_PUBLIC_URL is required/);
+
+    expect(() =>
+      loadGatewayConfig({
+        NODE_ENV: 'production',
+        WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH: 'false',
+        WEBBRIDGE_GATEWAY_PUBLIC_URL: 'http://gateway.example.com',
+        WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'prod-secret-at-least-32-chars-long',
+        WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS: 'https://claude.ai',
+      }),
+    ).toThrow(/must use https:\/\//);
+
+    const prodCfg = loadGatewayConfig({
+      NODE_ENV: 'production',
+      WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH: 'false',
+      WEBBRIDGE_GATEWAY_PUBLIC_URL: 'https://gateway.example.com/',
+      WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'prod-secret-at-least-32-chars-long',
+      WEBBRIDGE_GATEWAY_ALLOWED_ORIGINS: 'https://claude.ai,https://chatgpt.com',
+    });
+    expect(prodCfg.publicBaseUrl).toBe('https://gateway.example.com');
+    expect(prodCfg.allowedOrigins).toEqual(['https://claude.ai', 'https://chatgpt.com']);
+  });
+
+  it('handles concurrent SQLite operations, idempotent close, and post-close guards', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-sqlite-test-'));
+    try {
+      const dbPath = path.join(tempDir, 'gateway.sqlite');
+      const store = new SqliteControlPlaneStore(dbPath);
+
+      await Promise.all(
+        Array.from({ length: 10 }, (_, idx) =>
+          store.saveOAuthClient({
+            clientId: `client-${idx}`,
+            clientSecretHash: null,
+            clientName: `Client ${idx}`,
+            redirectUris: ['https://claude.ai/api/mcp/auth_callback'],
+            grantTypes: ['authorization_code', 'refresh_token'],
+            responseTypes: ['code'],
+            tokenEndpointAuthMethod: 'none',
+            createdAt: new Date().toISOString(),
+          }),
+        ),
+      );
+
+      const fetched = await Promise.all(
+        Array.from({ length: 10 }, (_, idx) => store.getOAuthClient(`client-${idx}`)),
+      );
+      expect(fetched.every((c) => c !== null)).toBe(true);
+
+      // Idempotent and concurrent close
+      await Promise.all([store.close(), store.close(), store.close()]);
+
+      await expect(store.getOAuthClient('client-0')).rejects.toThrow(/closed/);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
