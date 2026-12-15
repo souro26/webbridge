@@ -389,16 +389,27 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
         if (identityProvider instanceof OidcIdentityProvider) {
           await identityProvider.logout(req);
         }
+        const acceptsHtml = (req.headers.accept ?? '').includes('text/html');
+        const logoutCookie = buildCsrfCookieHeader({
+          name: 'wb_session',
+          value: '',
+          path: '/',
+          isSecure: isSecureCookie,
+          maxAgeSec: 0,
+        });
+        if (acceptsHtml) {
+          writeHtml(
+            res,
+            200,
+            `<!doctype html><html><head><title>Signed Out</title></head><body><h1>Signed Out</h1><p>Your WebBridge session has been revoked.</p><p><a href="/auth/login?return_to=/pair">Sign in again</a></p></body></html>`,
+            { 'Set-Cookie': logoutCookie },
+          );
+          return;
+        }
         res.writeHead(200, {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',
-          'Set-Cookie': buildCsrfCookieHeader({
-            name: 'wb_session',
-            value: '',
-            path: '/',
-            isSecure: isSecureCookie,
-            maxAgeSec: 0,
-          }),
+          'Set-Cookie': logoutCookie,
         });
         res.end(JSON.stringify({ loggedOut: true }));
         return;
@@ -717,6 +728,11 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
     <label>Pairing Code: <input type="text" name="pairingCode" value="${escapeHtml(code)}" required /></label><br/>
     <button type="submit">Approve Device</button>
   </form>
+  ${
+    identityProvider instanceof OidcIdentityProvider
+      ? '<form method="POST" action="/auth/logout" style="margin-top:16px"><button type="submit">Log out</button></form>'
+      : ''
+  }
 </body></html>`,
           {
             'Set-Cookie': buildCsrfCookieHeader({

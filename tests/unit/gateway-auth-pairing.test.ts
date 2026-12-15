@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  createGatewayServer,
   hasRequiredScope,
   InMemoryControlPlaneStore,
   isCimdClientId,
@@ -425,6 +426,27 @@ describe('Gateway OAuth 2.1, PKCE, pairing, and rate limiting', () => {
       await Promise.all([store.close(), store.close(), store.close()]);
 
       await expect(store.getOAuthClient('client-0')).rejects.toThrow(/closed/);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports repeated Gateway startup and graceful shutdown with SQLite without native crashes', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-gw-lifecycle-'));
+    try {
+      const dbPath = path.join(tempDir, 'gateway.sqlite');
+      for (let i = 0; i < 3; i++) {
+        const cfg = loadGatewayConfig({
+          WEBBRIDGE_GATEWAY_PORT: '0',
+          WEBBRIDGE_GATEWAY_DB_PATH: dbPath,
+          WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'test-lifecycle-secret-32-chars-!!',
+        });
+        const gw = createGatewayServer({ config: cfg });
+        const info = await gw.start();
+        const healthRes = await fetch(`${info.url}/health`);
+        expect(healthRes.status).toBe(200);
+        await gw.stop();
+      }
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
