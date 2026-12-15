@@ -131,6 +131,7 @@ export interface ControlPlaneStore {
   getExternalIdentity(issuer: string, subject: string): Promise<ExternalIdentityRecord | null>;
 
   saveOidcLoginTransaction(record: OidcLoginTransactionRecord): Promise<void>;
+  getOidcLoginTransaction(state: string): Promise<OidcLoginTransactionRecord | null>;
   consumeOidcLoginTransaction(
     state: string,
     consumedAt: string,
@@ -333,6 +334,11 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
 
   async saveOidcLoginTransaction(record: OidcLoginTransactionRecord): Promise<void> {
     this.oidcTransactions.set(record.state, { ...record });
+  }
+
+  async getOidcLoginTransaction(state: string): Promise<OidcLoginTransactionRecord | null> {
+    const existing = this.oidcTransactions.get(state);
+    return existing ? { ...existing } : null;
   }
 
   async consumeOidcLoginTransaction(
@@ -868,6 +874,23 @@ export class SqliteControlPlaneStore implements ControlPlaneStore {
         record.expiresAt,
         record.consumedAt,
       );
+  }
+
+  async getOidcLoginTransaction(state: string): Promise<OidcLoginTransactionRecord | null> {
+    this.assertOpen();
+    const row = this.db
+      .prepare('SELECT * FROM oidc_login_transactions WHERE state = ?')
+      .get(state) as Record<string, string | null> | undefined;
+    if (!row) return null;
+    return {
+      state: row.state as string,
+      txSecretHash: row.tx_secret_hash as string,
+      nonce: row.nonce as string,
+      codeVerifier: row.code_verifier as string,
+      returnTo: row.return_to as string,
+      expiresAt: row.expires_at as string,
+      consumedAt: row.consumed_at ?? null,
+    };
   }
 
   async consumeOidcLoginTransaction(

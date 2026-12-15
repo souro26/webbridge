@@ -25,6 +25,7 @@ export interface OidcIdentityProviderOptions {
   discoveryCacheTtlMs?: number;
   jwksCacheTtlMs?: number;
   clockSkewSec?: number;
+  maxIdTokenAgeSec?: number;
   isProduction?: boolean;
   store: ControlPlaneStore;
   logger?: GatewayLogger;
@@ -154,6 +155,7 @@ export class OidcIdentityProvider implements IdentityProvider {
   private readonly discoveryCacheTtlMs: number;
   private readonly jwksCacheTtlMs: number;
   private readonly clockSkewSec: number;
+  private readonly maxIdTokenAgeSec: number;
   private readonly isProduction: boolean;
   private readonly store: ControlPlaneStore;
   private readonly logger?: GatewayLogger;
@@ -175,6 +177,7 @@ export class OidcIdentityProvider implements IdentityProvider {
     this.discoveryCacheTtlMs = options.discoveryCacheTtlMs ?? 15 * 60 * 1000;
     this.jwksCacheTtlMs = options.jwksCacheTtlMs ?? 10 * 60 * 1000;
     this.clockSkewSec = options.clockSkewSec ?? 30;
+    this.maxIdTokenAgeSec = options.maxIdTokenAgeSec ?? 600;
     this.store = options.store;
     this.logger = options.logger;
     this.fetchFn = options.fetchFn ?? fetch;
@@ -265,17 +268,22 @@ export class OidcIdentityProvider implements IdentityProvider {
 
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
-    const tx = await this.store.consumeOidcLoginTransaction(params.state, nowIso);
-    if (!tx) {
+    const pendingTx = await this.store.getOidcLoginTransaction(params.state);
+    if (!pendingTx || pendingTx.consumedAt !== null) {
       throw new OidcAuthError('oidc_invalid_state', 'Invalid or already used OIDC state', 400);
     }
 
-    if (nowMs >= Date.parse(tx.expiresAt)) {
+    if (nowMs >= Date.parse(pendingTx.expiresAt)) {
       throw new OidcAuthError('oidc_invalid_state', 'OIDC login transaction has expired', 400);
     }
 
-    if (!safeEqualString(sha256Hex(params.txCookie), tx.txSecretHash)) {
+    if (!safeEqualString(sha256Hex(params.txCookie), pendingTx.txSecretHash)) {
       throw new OidcAuthError('oidc_invalid_state', 'OIDC transaction binding mismatch', 403);
+    }
+
+    const tx = await this.store.consumeOidcLoginTransaction(params.state, nowIso);
+    if (!tx) {
+      throw new OidcAuthError('oidc_invalid_state', 'Invalid or already used OIDC state', 400);
     }
 
     const discovery = await this.getDiscovery();
@@ -560,10 +568,19 @@ export class OidcIdentityProvider implements IdentityProvider {
     }
 
     const nowSec = Math.floor(this.now() / 1000);
-    if (typeof claims.exp !== 'number' || nowSec >= claims.exp + this.clockSkewSec) {
+    if (typeof claims.iat !== 'number' || !Number.isFinite(claims.iat)) {
+      throw new OidcAuthError('oidc_invalid_token', 'OIDC id_token missing valid iat claim', 401);
+    }
+    if (claims.iat > nowSec + this.clockSkewSec) {
+      throw new OidcAuthError('oidc_invalid_token', 'OIDC id_token issued in the future', 401);
+    }
+    if (nowSec - claims.iat > this.maxIdTokenAgeSec + this.clockSkewSec) {
+      throw new OidcAuthError('oidc_invalid_token', 'OIDC id_token is too old', 401);
+    }
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || nowSec >= claims.exp + this.clockSkewSec) {
       throw new OidcAuthError('oidc_invalid_token', 'OIDC id_token has expired', 401);
     }
-    if (typeof claims.nbf === 'number' && nowSec + this.clockSkewSec < claims.nbf) {
+    if (typeof claims.nbf === 'number' && (!Number.isFinite(claims.nbf) || nowSec + this.clockSkewSec < claims.nbf)) {
       throw new OidcAuthError('oidc_invalid_token', 'OIDC id_token is not yet valid', 401);
     }
 

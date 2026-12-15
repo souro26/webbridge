@@ -29,7 +29,9 @@ function makeMockOidcFetch(opts: {
   let activeKey = opts.keyPair1;
   let outageMode: 'none' | 'discovery' | 'jwks' | 'token' = 'none';
   let overrideClaims: Record<string, unknown> = {};
-  let overrideAlg: 'RS256' | 'none' = 'RS256';
+  let deletedClaims: string[] = [];
+  let overrideAlg: 'RS256' | 'HS256' | 'none' = 'RS256';
+  let overrideRawIdToken: string | null = null;
   let overrideSub = 'auth0|user-alice';
   let capturedNonce = '';
   let capturedCodeChallenge = '';
@@ -85,10 +87,15 @@ function makeMockOidcFetch(opts: {
         nonce: capturedNonce,
         ...overrideClaims,
       };
+      for (const k of deletedClaims) {
+        delete claims[k];
+      }
       const idToken =
-        overrideAlg === 'none'
-          ? `${Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.`
-          : signJwtRs256(claims, activeKey.privateKey, activeKey.kid);
+        overrideRawIdToken !== null
+          ? overrideRawIdToken
+          : overrideAlg === 'none' || overrideAlg === 'HS256'
+            ? `${Buffer.from(JSON.stringify({ alg: overrideAlg, typ: 'JWT' })).toString('base64url')}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.fake-sig`
+            : signJwtRs256(claims, activeKey.privateKey, activeKey.kid);
 
       return new Response(
         JSON.stringify({
@@ -111,11 +118,15 @@ function makeMockOidcFetch(opts: {
     setOutage(mode: 'none' | 'discovery' | 'jwks' | 'token') {
       outageMode = mode;
     },
-    setClaims(claims: Record<string, unknown>) {
+    setClaims(claims: Record<string, unknown>, del: string[] = []) {
       overrideClaims = claims;
+      deletedClaims = del;
     },
-    setAlg(alg: 'RS256' | 'none') {
+    setAlg(alg: 'RS256' | 'HS256' | 'none') {
       overrideAlg = alg;
+    },
+    setRawIdToken(raw: string | null) {
+      overrideRawIdToken = raw;
     },
     setSub(sub: string) {
       overrideSub = sub;
@@ -404,16 +415,35 @@ describe('Gateway Production OIDC IdentityProvider', () => {
       fetchFn: mockIdp.fetchFn,
     });
 
-    // Invalid state / missing tx cookie
+    // Invalid state / missing tx cookie MUST NOT consume the legitimate transaction
     const s0 = await oidc.startLogin('/');
     const state0 = mockIdp.captureAuthUrl(s0.authorizationUrl);
     await expect(
       oidc.handleCallback({ code: 'c', state: state0, txCookie: 'wrong-tx-cookie' }),
-    ).rejects.toMatchObject({ code: 'oidc_invalid_state' });
+    ).rejects.toMatchObject({ code: 'oidc_invalid_state', statusCode: 403 });
+    // Legitimate callback with the real cookie still succeeds!
+    const validAfterBadCookie = await oidc.handleCallback({
+      code: 'c',
+      state: state0,
+      txCookie: s0.txCookieValue,
+    });
+    expect(validAfterBadCookie.user.userId).toMatch(/^usr_/);
     // Replay of consumed state fails
     await expect(
       oidc.handleCallback({ code: 'c', state: state0, txCookie: s0.txCookieValue }),
     ).rejects.toMatchObject({ code: 'oidc_invalid_state' });
+
+    // Concurrent valid callback attempts: only one succeeds, the other is rejected
+    const sConc = await oidc.startLogin('/');
+    const stateConc = mockIdp.captureAuthUrl(sConc.authorizationUrl);
+    const [r1, r2] = await Promise.allSettled([
+      oidc.handleCallback({ code: 'c', state: stateConc, txCookie: sConc.txCookieValue }),
+      oidc.handleCallback({ code: 'c', state: stateConc, txCookie: sConc.txCookieValue }),
+    ]);
+    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+    const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
 
     // Invalid nonce
     mockIdp.setClaims({ nonce: 'wrong-nonce' });
@@ -477,5 +507,77 @@ describe('Gateway Production OIDC IdentityProvider', () => {
       oidc.handleCallback({ code: 'c', state: state8, txCookie: s8.txCookieValue }),
     ).rejects.toMatchObject({ code: 'oidc_unavailable', statusCode: 503 });
     mockIdp.setOutage('none');
+
+    // iat validation: missing, non-numeric, future beyond clock skew, unreasonably old
+    for (const [claims, del] of [
+      [{}, ['iat']],
+      [{ iat: 'not-a-number' }, []],
+      [{ iat: Math.floor(Date.now() / 1000) + 120 }, []],
+      [{ iat: Math.floor(Date.now() / 1000) - 3600 }, []],
+    ] as Array<[Record<string, unknown>, string[]]>) {
+      mockIdp.setClaims(claims, del);
+      const sx = await oidc.startLogin('/');
+      const statex = mockIdp.captureAuthUrl(sx.authorizationUrl);
+      await expect(
+        oidc.handleCallback({ code: 'c', state: statex, txCookie: sx.txCookieValue }),
+      ).rejects.toMatchObject({ code: 'oidc_invalid_token' });
+    }
+
+    // Multiple audiences: missing azp -> rejected; wrong azp -> rejected; matching azp -> accepted
+    mockIdp.setClaims({ aud: [clientId, 'https://other-aud.example'] });
+    const sAudMissingAzp = await oidc.startLogin('/');
+    await expect(
+      oidc.handleCallback({
+        code: 'c',
+        state: mockIdp.captureAuthUrl(sAudMissingAzp.authorizationUrl),
+        txCookie: sAudMissingAzp.txCookieValue,
+      }),
+    ).rejects.toMatchObject({ code: 'oidc_invalid_token' });
+
+    mockIdp.setClaims({ aud: [clientId, 'https://other-aud.example'], azp: 'wrong-azp' });
+    const sAudWrongAzp = await oidc.startLogin('/');
+    await expect(
+      oidc.handleCallback({
+        code: 'c',
+        state: mockIdp.captureAuthUrl(sAudWrongAzp.authorizationUrl),
+        txCookie: sAudWrongAzp.txCookieValue,
+      }),
+    ).rejects.toMatchObject({ code: 'oidc_invalid_token' });
+
+    mockIdp.setClaims({ aud: [clientId, 'https://other-aud.example'], azp: clientId });
+    const sAudValidAzp = await oidc.startLogin('/');
+    const validMultiAud = await oidc.handleCallback({
+      code: 'c',
+      state: mockIdp.captureAuthUrl(sAudValidAzp.authorizationUrl),
+      txCookie: sAudValidAzp.txCookieValue,
+    });
+    expect(validMultiAud.user.userId).toMatch(/^usr_/);
+    mockIdp.setClaims({});
+
+    // Unsupported symmetric signing algorithm (HS256)
+    mockIdp.setAlg('HS256');
+    const sHs = await oidc.startLogin('/');
+    await expect(
+      oidc.handleCallback({
+        code: 'c',
+        state: mockIdp.captureAuthUrl(sHs.authorizationUrl),
+        txCookie: sHs.txCookieValue,
+      }),
+    ).rejects.toMatchObject({ code: 'oidc_invalid_token' });
+    mockIdp.setAlg('RS256');
+
+    // Malformed JWT segments
+    for (const badJwt of ['only-one', 'two.parts', 'a.b.c.d', '!!!.???.sig']) {
+      mockIdp.setRawIdToken(badJwt);
+      const sBad = await oidc.startLogin('/');
+      await expect(
+        oidc.handleCallback({
+          code: 'c',
+          state: mockIdp.captureAuthUrl(sBad.authorizationUrl),
+          txCookie: sBad.txCookieValue,
+        }),
+      ).rejects.toMatchObject({ code: 'oidc_invalid_token' });
+    }
+    mockIdp.setRawIdToken(null);
   });
 });
