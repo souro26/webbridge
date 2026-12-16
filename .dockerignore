@@ -1,0 +1,17 @@
+.git
+.github
+.env
+.env.*
+node_modules
+**/node_modules
+**/dist
+dist-packages
+playwright-report
+test-results
+coverage
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.DS_Store
+Thumbs.db

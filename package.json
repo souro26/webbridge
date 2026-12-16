@@ -20,6 +20,7 @@
     "dev:gateway": "pnpm --filter @webbridge/gateway dev",
     "dev:extension": "pnpm --filter @webbridge/extension dev",
     "test:gateway": "vitest run gateway-",
+    "package:extension": "pnpm --filter @webbridge/extension build && node scripts/package-extension.mjs",
     "clean": "pnpm -r clean"
   },
   "devDependencies": {
