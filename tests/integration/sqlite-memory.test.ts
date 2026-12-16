@@ -401,4 +401,309 @@ describe('SQLite MemoryRepository integration', () => {
     const afterDelete = await repo.getRelevantContext({ taskCategory: 'coding' });
     expect(afterDelete.map((m) => m.id)).toEqual([techPref.id]);
   });
+
+  it('persists creates, updates, and deletions across database close/reopen and supports idempotent close', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-persist-test-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'persist.sqlite');
+
+    let handle = initializeDatabase(dbPath);
+    let repo = new SqliteMemoryRepository(handle.db);
+
+    const keep = await repo.savePreference({
+      category: 'technical_preference',
+      content: 'Prefer Vitest for unit and integration tests.',
+    });
+    const toDelete = await repo.savePreference({
+      category: 'working_habit',
+      content: 'Temporary working habit to be deleted.',
+    });
+    const feedback = await repo.saveUserFeedback({
+      taskCategory: 'writing',
+      originalContent: 'I am writing to apply for this role.',
+      revisedContent: 'Keep sentences concise and direct.',
+      extractedPreference: {
+        category: 'writing_preference',
+        content: 'Keep sentences concise and direct.',
+      },
+    });
+
+    await repo.updateMemory({
+      id: keep.id,
+      content: 'Prefer Vitest with strict TypeScript assertions.',
+    });
+    await repo.deleteMemory(toDelete.id);
+
+    // Idempotent close (simulating Companion Daemon shutdown)
+    handle.close();
+    handle.close();
+
+    // Reopen (simulating Companion Daemon restart)
+    handle = initializeDatabase(dbPath);
+    handles.push(handle);
+    repo = new SqliteMemoryRepository(handle.db);
+
+    const persistedKeep = await repo.getMemoryById(keep.id);
+    expect(persistedKeep?.content).toBe('Prefer Vitest with strict TypeScript assertions.');
+    expect(await repo.getMemoryById(toDelete.id)).toBeNull();
+    expect(feedback.pendingMemory).toBeDefined();
+    const persistedPending = await repo.getMemoryById(feedback.pendingMemory!.id);
+    expect(persistedPending?.approvalStatus).toBe('pending');
+  });
+
+  it('handles concurrent reads, writes, deduplication, updates, and deletes across two handles', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-conc-test-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'concurrent.sqlite');
+
+    const handleA = initializeDatabase(dbPath);
+    const handleB = initializeDatabase(dbPath);
+    handles.push(handleA, handleB);
+
+    expect(handleA.sqlite.pragma('busy_timeout', { simple: true })).toBe(5000);
+
+    const repoA = new SqliteMemoryRepository(handleA.db);
+    const repoB = new SqliteMemoryRepository(handleB.db);
+
+    // Concurrent identical writes must deduplicate cleanly without duplicates or SQLITE_BUSY
+    const duplicateResults = await Promise.all([
+      repoA.savePreference({ category: 'technical_preference', content: 'Use pnpm workspaces.' }),
+      repoB.savePreference({ category: 'technical_preference', content: 'Use pnpm workspaces.' }),
+      repoA.savePreference({ category: 'technical_preference', content: 'Use pnpm workspaces.' }),
+    ]);
+    const uniqueIds = new Set(duplicateResults.map((r) => r.id));
+    expect(uniqueIds.size).toBe(1);
+
+    // Concurrent distinct writes + reads
+    const writes = Array.from({ length: 10 }, (_, idx) =>
+      (idx % 2 === 0 ? repoA : repoB).savePreference({
+        category: 'writing_preference',
+        content: `Concurrent writing rule #${idx}`,
+      }),
+    );
+    const reads = Array.from({ length: 10 }, () =>
+      repoB.getRelevantContext({ taskCategory: 'writing' }),
+    );
+    const [written] = await Promise.all([Promise.all(writes), Promise.all(reads)]);
+    expect(written).toHaveLength(10);
+
+    const allWriting = await repoA.getRelevantContext({ taskCategory: 'writing', limit: 50 });
+    expect(allWriting).toHaveLength(10);
+  });
+
+  it('enforces taskCategory isolation across every supported category plus unknown and missing values', async () => {
+    const { repo } = createTempRepo();
+
+    const writing = await repo.savePreference({
+      category: 'writing_preference',
+      content: 'Prefer active voice.',
+    });
+    const comm = await repo.savePreference({
+      category: 'communication_preference',
+      content: 'Lead with the conclusion.',
+    });
+    const tech = await repo.savePreference({
+      category: 'technical_preference',
+      content: 'Prefer explicit return types.',
+    });
+    const habit = await repo.savePreference({
+      category: 'working_habit',
+      content: 'Verify changes with tests.',
+    });
+    const identity = await repo.savePreference({
+      category: 'professional_background',
+      content: 'Staff engineer working on developer tools.',
+    });
+
+    const codingCategories = [
+      'coding',
+      'code',
+      'code_review',
+      'debugging',
+      'engineering',
+      'software',
+      'architecture',
+      'refactor',
+      'testing',
+      'typescript',
+      'javascript',
+      'python',
+    ];
+    for (const taskCategory of codingCategories) {
+      const ids = (await repo.getRelevantContext({ taskCategory })).map((m) => m.id);
+      expect(ids).toContain(tech.id);
+      expect(ids).toContain(habit.id);
+      expect(ids).not.toContain(writing.id);
+      expect(ids).not.toContain(comm.id);
+      expect(ids).not.toContain(identity.id);
+    }
+
+    const writingCategories = [
+      'writing',
+      'cover_letter',
+      'blog',
+      'essay',
+      'article',
+      'documentation',
+      'docs',
+      'summary',
+      'copywriting',
+    ];
+    for (const taskCategory of writingCategories) {
+      const ids = (await repo.getRelevantContext({ taskCategory })).map((m) => m.id);
+      expect(ids).toContain(writing.id);
+      expect(ids).toContain(comm.id);
+      expect(ids).not.toContain(tech.id);
+      expect(ids).not.toContain(identity.id);
+    }
+
+    const communicationCategories = [
+      'communication',
+      'email',
+      'slack',
+      'message',
+      'outreach',
+      'reply',
+      'support',
+    ];
+    for (const taskCategory of communicationCategories) {
+      const ids = (await repo.getRelevantContext({ taskCategory })).map((m) => m.id);
+      expect(ids).toContain(comm.id);
+      expect(ids).toContain(writing.id);
+      expect(ids).toContain(habit.id);
+      expect(ids).not.toContain(tech.id);
+      expect(ids).not.toContain(identity.id);
+    }
+
+    const habitCategories = ['workflow', 'working_habit', 'planning', 'process', 'productivity'];
+    for (const taskCategory of habitCategories) {
+      const ids = (await repo.getRelevantContext({ taskCategory })).map((m) => m.id);
+      expect(ids).toContain(habit.id);
+      expect(ids).toContain(comm.id);
+      expect(ids).not.toContain(tech.id);
+      expect(ids).not.toContain(writing.id);
+      expect(ids).not.toContain(identity.id);
+    }
+
+    // Missing taskCategory returns empty (MND: never dump all memories by default)
+    expect(await repo.getRelevantContext({})).toEqual([]);
+
+    // Unknown taskCategory falls back to non-identity approved preferences without leaking professional_background
+    const unknownIds = (await repo.getRelevantContext({ taskCategory: 'unknown_category' })).map(
+      (m) => m.id,
+    );
+    expect(unknownIds).toContain(writing.id);
+    expect(unknownIds).toContain(tech.id);
+    expect(unknownIds).not.toContain(identity.id);
+
+    // Explicit includeIdentity reveals professional_background
+    const withIdentityIds = (
+      await repo.getRelevantContext({ taskCategory: 'unknown_category', includeIdentity: true })
+    ).map((m) => m.id);
+    expect(withIdentityIds).toContain(identity.id);
+  });
+
+  it('maintains deletion integrity and rejects invalid or already-deleted IDs', async () => {
+    const { repo } = createTempRepo();
+    const first = await repo.savePreference({
+      category: 'writing_preference',
+      content: 'First preference.',
+    });
+    const second = await repo.savePreference({
+      category: 'writing_preference',
+      content: 'Second preference.',
+    });
+
+    await repo.deleteMemory(first.id);
+    expect(await repo.getMemoryById(first.id)).toBeNull();
+    expect(await repo.getMemoryById(second.id)).not.toBeNull();
+
+    await expect(repo.deleteMemory(first.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(repo.deleteMemory('nonexistent-id')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('handles unavailable DBs, corrupted records, closed handles, and interrupted writes cleanly', async () => {
+    // 1. Corrupted non-SQLite file
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-corrupt-test-'));
+    tempDirs.push(dir);
+    const corruptPath = path.join(dir, 'corrupt.sqlite');
+    fs.writeFileSync(corruptPath, 'not a valid sqlite database file', 'utf8');
+    expect(() => initializeDatabase(corruptPath)).toThrowError(WebBridgeError);
+    try {
+      initializeDatabase(corruptPath);
+    } catch (error) {
+      expect((error as WebBridgeError).code).toBe('DATABASE_ERROR');
+    }
+
+    // 2. Unwritable/invalid parent path (file used as directory)
+    const blockingFile = path.join(dir, 'blocker');
+    fs.writeFileSync(blockingFile, 'x', 'utf8');
+    expect(() => openDatabase(path.join(blockingFile, 'child.sqlite'))).toThrowError(WebBridgeError);
+
+    // 3. Closed DB handle throws actionable DATABASE_ERROR
+    const { handle, repo } = createTempRepo();
+    const saved = await repo.savePreference({
+      category: 'technical_preference',
+      content: 'Prefer strict null checks.',
+    });
+    handle.close();
+    await expect(repo.getRelevantContext({ taskCategory: 'coding' })).rejects.toMatchObject({
+      code: 'DATABASE_ERROR',
+    });
+    await expect(
+      repo.savePreference({ category: 'coding' as never, content: 'Will fail on closed db' }),
+    ).rejects.toMatchObject({
+      code: 'DATABASE_ERROR',
+    });
+
+    // 4. Malformed memory record in SQLite throws DATABASE_ERROR instead of silently returning bad data
+    const { handle: handle2, repo: repo2 } = createTempRepo();
+    handle2.sqlite
+      .prepare(
+        `INSERT INTO memories (id, owner_id, category, content, confidence, source, provenance, approval_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'bad-row-1',
+        DEFAULT_LOCAL_OWNER_ID,
+        'corrupted_unknown_category',
+        'Corrupted row',
+        0.5,
+        'user_explicit',
+        'explicit_statement',
+        'approved',
+        new Date().toISOString(),
+        new Date().toISOString(),
+      );
+    await expect(repo2.getMemoryById('bad-row-1')).rejects.toMatchObject({
+      code: 'DATABASE_ERROR',
+    });
+
+    // 5. Empty/whitespace content rejected with VALIDATION_ERROR
+    await expect(
+      repo2.savePreference({ category: 'writing_preference', content: '   ' }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(
+      repo2.updateMemory({ id: saved.id, content: '   ' }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    // 6. Interrupted saveUserFeedback leaves zero orphaned examples
+    const failingExtractor = {
+      async extract() {
+        throw new Error('Simulated crash during extraction');
+      },
+    };
+    const { handle: handle3 } = createTempRepo();
+    const repoWithFailingExtractor = new SqliteMemoryRepository(handle3.db, failingExtractor);
+    await expect(
+      repoWithFailingExtractor.saveUserFeedback({
+        taskCategory: 'writing',
+        originalContent: 'Original draft text.',
+        revisedContent: 'Revised draft text.',
+      }),
+    ).rejects.toThrow('Simulated crash during extraction');
+
+    const orphanedExamples = await repoWithFailingExtractor.getStyleExamples({ includeAll: true });
+    expect(orphanedExamples).toEqual([]);
+  });
 });

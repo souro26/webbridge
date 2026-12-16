@@ -133,7 +133,188 @@ function isContradictory(a: string, b: string): boolean {
   return false;
 }
 
+const VALID_MEMORY_CATEGORIES = new Set<MemoryCategory>([
+  'writing_preference',
+  'communication_preference',
+  'technical_preference',
+  'working_habit',
+  'professional_background',
+  'tone_formatting',
+  'technical_description',
+  'repeated_correction',
+  'approved_example',
+]);
+
+const VALID_MEMORY_SOURCES = new Set<MemorySource>([
+  'user_explicit',
+  'user_correction',
+  'approved_example',
+]);
+
+const VALID_MEMORY_PROVENANCES = new Set<MemoryProvenance>([
+  'explicit_statement',
+  'inferred_from_edit',
+  'user_profile',
+]);
+
+const VALID_APPROVAL_STATUSES = new Set<ApprovalStatus>(['pending', 'approved', 'rejected']);
+
+const VALID_MEMORY_EVENT_TYPES = new Set<MemoryEventType>([
+  'created',
+  'updated',
+  'approved',
+  'rejected',
+  'deleted',
+  'retrieved',
+]);
+
+const CODING_TASKS = new Set([
+  'coding',
+  'code',
+  'code_review',
+  'debugging',
+  'engineering',
+  'software',
+  'architecture',
+  'refactor',
+  'testing',
+  'typescript',
+  'javascript',
+  'python',
+]);
+
+const WRITING_TASKS = new Set([
+  'writing',
+  'cover_letter',
+  'blog',
+  'essay',
+  'article',
+  'documentation',
+  'docs',
+  'summary',
+  'copywriting',
+]);
+
+const COMMUNICATION_TASKS = new Set([
+  'communication',
+  'email',
+  'slack',
+  'message',
+  'outreach',
+  'reply',
+  'support',
+]);
+
+const HABIT_TASKS = new Set(['workflow', 'working_habit', 'planning', 'process', 'productivity']);
+
+function resolveCategoriesForTask(
+  taskCategory: string | undefined,
+  includeIdentity: boolean,
+): MemoryCategory[] {
+  const normalized = taskCategory?.trim().toLowerCase() ?? '';
+  let categories: MemoryCategory[];
+
+  if (CODING_TASKS.has(normalized)) {
+    categories = [
+      'technical_preference',
+      'technical_description',
+      'working_habit',
+      'repeated_correction',
+    ];
+  } else if (WRITING_TASKS.has(normalized)) {
+    categories = [
+      'writing_preference',
+      'tone_formatting',
+      'communication_preference',
+      'repeated_correction',
+      'approved_example',
+    ];
+  } else if (COMMUNICATION_TASKS.has(normalized)) {
+    categories = [
+      'communication_preference',
+      'tone_formatting',
+      'writing_preference',
+      'working_habit',
+      'repeated_correction',
+      'approved_example',
+    ];
+  } else if (HABIT_TASKS.has(normalized)) {
+    categories = ['working_habit', 'communication_preference', 'repeated_correction'];
+  } else {
+    categories = [
+      'writing_preference',
+      'communication_preference',
+      'technical_preference',
+      'working_habit',
+      'tone_formatting',
+      'technical_description',
+      'repeated_correction',
+      'approved_example',
+    ];
+  }
+
+  if (includeIdentity) {
+    categories.push('professional_background');
+  }
+  return categories;
+}
+
+function parseJsonRecord(raw: string | null, context: string): Record<string, unknown> | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new WebBridgeError('DATABASE_ERROR', `Malformed JSON object in ${context}`);
+    }
+    return parsed as Record<string, unknown>;
+  } catch (error) {
+    if (error instanceof WebBridgeError) {
+      throw error;
+    }
+    throw new WebBridgeError('DATABASE_ERROR', `Corrupted JSON in ${context}`, { cause: error });
+  }
+}
+
+function runDb<T>(operation: string, fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    if (error instanceof WebBridgeError) {
+      throw error;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new WebBridgeError('DATABASE_ERROR', `${operation} failed: ${message}`, {
+      cause: error,
+    });
+  }
+}
+
+function requireNonEmptyContent(content: string, label = 'Memory content'): string {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    throw new WebBridgeError('VALIDATION_ERROR', `${label} cannot be empty`);
+  }
+  return trimmed;
+}
+
 function mapMemoryRow(row: typeof memories.$inferSelect): MemoryEntry {
+  if (!VALID_MEMORY_CATEGORIES.has(row.category as MemoryCategory)) {
+    throw new WebBridgeError('DATABASE_ERROR', `Malformed memory record ${row.id}: invalid category`);
+  }
+  if (!VALID_MEMORY_SOURCES.has(row.source as MemorySource)) {
+    throw new WebBridgeError('DATABASE_ERROR', `Malformed memory record ${row.id}: invalid source`);
+  }
+  if (!VALID_MEMORY_PROVENANCES.has(row.provenance as MemoryProvenance)) {
+    throw new WebBridgeError('DATABASE_ERROR', `Malformed memory record ${row.id}: invalid provenance`);
+  }
+  if (!VALID_APPROVAL_STATUSES.has(row.approvalStatus as ApprovalStatus)) {
+    throw new WebBridgeError('DATABASE_ERROR', `Malformed memory record ${row.id}: invalid approvalStatus`);
+  }
+  if (!row.content.trim()) {
+    throw new WebBridgeError('DATABASE_ERROR', `Malformed memory record ${row.id}: empty content`);
+  }
   return {
     id: row.id,
     ownerId: row.ownerId,
@@ -175,53 +356,55 @@ export class SqliteMemoryRepository implements MemoryRepository {
     options?: { includeIdentity?: boolean },
   ): Promise<UserProfile | null> {
     const owner = this.resolveOwnerId(ownerId);
-    const row = this.db
-      .select()
-      .from(userProfile)
-      .where(eq(userProfile.ownerId, owner))
-      .limit(1)
-      .all()[0];
-    if (!row) return null;
+    return runDb('getUserProfile', () => {
+      const row = this.db
+        .select()
+        .from(userProfile)
+        .where(eq(userProfile.ownerId, owner))
+        .limit(1)
+        .all()[0];
+      if (!row) return null;
 
-    const includeIdentity = options?.includeIdentity === true;
-    return {
-      id: row.id,
-      ownerId: row.ownerId,
-      ...(includeIdentity && row.displayName ? { displayName: row.displayName } : {}),
-      ...(includeIdentity && row.professionalBackground
-        ? { professionalBackground: row.professionalBackground }
-        : {}),
-      writingStyle: row.writingStyle ?? undefined,
-      tone: row.tone ?? undefined,
-      formattingPreferences: row.formattingPreferences ?? undefined,
-      generalPreferences: row.generalPreferencesJson
-        ? (JSON.parse(row.generalPreferencesJson) as Record<string, unknown>)
-        : undefined,
-      updatedAt: row.updatedAt,
-    };
+      const includeIdentity = options?.includeIdentity === true;
+      return {
+        id: row.id,
+        ownerId: row.ownerId,
+        ...(includeIdentity && row.displayName ? { displayName: row.displayName } : {}),
+        ...(includeIdentity && row.professionalBackground
+          ? { professionalBackground: row.professionalBackground }
+          : {}),
+        writingStyle: row.writingStyle ?? undefined,
+        tone: row.tone ?? undefined,
+        formattingPreferences: row.formattingPreferences ?? undefined,
+        generalPreferences: parseJsonRecord(row.generalPreferencesJson, `user_profile(${row.id})`),
+        updatedAt: row.updatedAt,
+      };
+    });
   }
 
   async upsertUserProfile(params: UpsertUserProfileParams): Promise<UserProfile> {
     const owner = this.resolveOwnerId(params.ownerId);
-    const now = new Date().toISOString();
-    const existing = this.db
-      .select()
-      .from(userProfile)
-      .where(eq(userProfile.ownerId, owner))
-      .limit(1)
-      .all()[0];
+    return runDb('upsertUserProfile', () => {
+      const now = new Date().toISOString();
+      const existing = this.db
+        .select()
+        .from(userProfile)
+        .where(eq(userProfile.ownerId, owner))
+        .limit(1)
+        .all()[0];
 
-    const id = existing?.id ?? owner;
+      const id = existing?.id ?? owner;
 
-    const resolveField = (incoming: string | null | undefined, prev: string | null | undefined): string | undefined => {
-      if (incoming === null) return undefined;
-      if (incoming !== undefined) return incoming;
-      return prev ?? undefined;
-    };
+      const resolveField = (incoming: string | null | undefined, prev: string | null | undefined): string | undefined => {
+        if (incoming === null) return undefined;
+        if (incoming !== undefined) return incoming;
+        return prev ?? undefined;
+      };
 
-    const existingGeneral = existing?.generalPreferencesJson
-      ? (JSON.parse(existing.generalPreferencesJson) as Record<string, unknown>)
-      : undefined;
+      const existingGeneral = parseJsonRecord(
+        existing?.generalPreferencesJson ?? null,
+        `user_profile(${id})`,
+      );
 
     const merged: UserProfile = {
       id,
@@ -263,11 +446,14 @@ export class SqliteMemoryRepository implements MemoryRepository {
     }
 
     return merged;
+    });
   }
 
   async deleteUserProfile(ownerId?: string): Promise<void> {
     const owner = this.resolveOwnerId(ownerId);
-    this.db.delete(userProfile).where(eq(userProfile.ownerId, owner)).run();
+    runDb('deleteUserProfile', () => {
+      this.db.delete(userProfile).where(eq(userProfile.ownerId, owner)).run();
+    });
   }
 
   private insertMemoryWithDedupeAndContradictions(params: {
@@ -363,43 +549,51 @@ export class SqliteMemoryRepository implements MemoryRepository {
 
   async createMemory(params: CreateMemoryParams): Promise<MemoryEntry> {
     const owner = this.resolveOwnerId(params.ownerId);
+    const content = requireNonEmptyContent(params.content);
     const source = params.source ?? 'user_explicit';
     const provenance =
       params.provenance ?? (source === 'user_correction' ? 'inferred_from_edit' : 'explicit_statement');
 
-    return this.insertMemoryWithDedupeAndContradictions({
-      owner,
-      category: params.category,
-      content: params.content,
-      confidence: params.confidence ?? (source === 'user_explicit' ? 0.95 : 0.75),
-      source,
-      provenance,
-      approvalStatus: params.approvalStatus ?? (source === 'user_correction' ? 'pending' : 'pending'),
-    });
+    return runDb('createMemory', () =>
+      this.insertMemoryWithDedupeAndContradictions({
+        owner,
+        category: params.category,
+        content,
+        confidence: params.confidence ?? (source === 'user_explicit' ? 0.95 : 0.75),
+        source,
+        provenance,
+        approvalStatus: params.approvalStatus ?? (source === 'user_correction' ? 'pending' : 'pending'),
+      }),
+    );
   }
 
   async savePreference(params: SavePreferenceParams): Promise<MemoryEntry> {
     const owner = this.resolveOwnerId(params.ownerId);
-    return this.insertMemoryWithDedupeAndContradictions({
-      owner,
-      category: params.category,
-      content: params.content,
-      confidence: 0.95,
-      source: 'user_explicit',
-      provenance: 'explicit_statement',
-      approvalStatus: params.requireApproval ? 'pending' : 'approved',
-    });
+    const content = requireNonEmptyContent(params.content);
+    return runDb('savePreference', () =>
+      this.insertMemoryWithDedupeAndContradictions({
+        owner,
+        category: params.category,
+        content,
+        confidence: 0.95,
+        source: 'user_explicit',
+        provenance: 'explicit_statement',
+        approvalStatus: params.requireApproval ? 'pending' : 'approved',
+      }),
+    );
   }
 
   async getMemoryById(id: string, ownerId?: string): Promise<MemoryEntry | null> {
     const owner = this.resolveOwnerId(ownerId);
-    const row = this.db
-      .select()
-      .from(memories)
-      .where(and(eq(memories.id, id), eq(memories.ownerId, owner)))
-      .limit(1)
-      .all()[0];
-    return row ? mapMemoryRow(row) : null;
+    return runDb('getMemoryById', () => {
+      const row = this.db
+        .select()
+        .from(memories)
+        .where(and(eq(memories.id, id), eq(memories.ownerId, owner)))
+        .limit(1)
+        .all()[0];
+      return row ? mapMemoryRow(row) : null;
+    });
   }
 
   async getRelevantContext(params: GetRelevantContextParams): Promise<MemoryEntry[]> {
@@ -414,131 +608,42 @@ export class SqliteMemoryRepository implements MemoryRepository {
       return [];
     }
 
-    const conditions = [eq(memories.ownerId, owner)];
+    return runDb('getRelevantContext', () => {
+      const conditions = [eq(memories.ownerId, owner)];
 
-    if (params.approvedOnly !== false) {
-      conditions.push(eq(memories.approvalStatus, 'approved'));
-    }
-
-const CODING_TASKS = new Set([
-  'coding',
-  'code',
-  'code_review',
-  'debugging',
-  'engineering',
-  'software',
-  'architecture',
-  'refactor',
-  'testing',
-  'typescript',
-  'javascript',
-  'python',
-]);
-
-const WRITING_TASKS = new Set([
-  'writing',
-  'cover_letter',
-  'blog',
-  'essay',
-  'article',
-  'documentation',
-  'docs',
-  'summary',
-  'copywriting',
-]);
-
-const COMMUNICATION_TASKS = new Set([
-  'communication',
-  'email',
-  'slack',
-  'message',
-  'outreach',
-  'reply',
-  'support',
-]);
-
-const HABIT_TASKS = new Set(['workflow', 'working_habit', 'planning', 'process', 'productivity']);
-
-function resolveCategoriesForTask(
-  taskCategory: string | undefined,
-  includeIdentity: boolean,
-): MemoryCategory[] {
-  const normalized = taskCategory?.trim().toLowerCase() ?? '';
-  let categories: MemoryCategory[];
-
-  if (CODING_TASKS.has(normalized)) {
-    categories = [
-      'technical_preference',
-      'technical_description',
-      'working_habit',
-      'repeated_correction',
-    ];
-  } else if (WRITING_TASKS.has(normalized)) {
-    categories = [
-      'writing_preference',
-      'tone_formatting',
-      'communication_preference',
-      'repeated_correction',
-      'approved_example',
-    ];
-  } else if (COMMUNICATION_TASKS.has(normalized)) {
-    categories = [
-      'communication_preference',
-      'tone_formatting',
-      'writing_preference',
-      'working_habit',
-      'repeated_correction',
-      'approved_example',
-    ];
-  } else if (HABIT_TASKS.has(normalized)) {
-    categories = ['working_habit', 'communication_preference', 'repeated_correction'];
-  } else {
-    categories = [
-      'writing_preference',
-      'communication_preference',
-      'technical_preference',
-      'working_habit',
-      'tone_formatting',
-      'technical_description',
-      'repeated_correction',
-      'approved_example',
-    ];
-  }
-
-  if (includeIdentity) {
-    categories.push('professional_background');
-  }
-  return categories;
-}
-
-    let effectiveCategories = params.categories;
-    if (!effectiveCategories || effectiveCategories.length === 0) {
-      effectiveCategories = resolveCategoriesForTask(
-        params.taskCategory,
-        Boolean(params.includeIdentity),
-      );
-    } else if (!params.includeIdentity) {
-      effectiveCategories = effectiveCategories.filter((c) => c !== 'professional_background');
-      if (effectiveCategories.length === 0) {
-        return [];
+      if (params.approvedOnly !== false) {
+        conditions.push(eq(memories.approvalStatus, 'approved'));
       }
-    }
 
-    conditions.push(inArray(memories.category, effectiveCategories));
+      let effectiveCategories = params.categories;
+      if (!effectiveCategories || effectiveCategories.length === 0) {
+        effectiveCategories = resolveCategoriesForTask(
+          params.taskCategory,
+          Boolean(params.includeIdentity),
+        );
+      } else if (!params.includeIdentity) {
+        effectiveCategories = effectiveCategories.filter((c) => c !== 'professional_background');
+        if (effectiveCategories.length === 0) {
+          return [];
+        }
+      }
 
-    if (params.query && params.query.trim().length > 0) {
-      conditions.push(like(memories.content, `%${params.query.trim()}%`));
-    }
+      conditions.push(inArray(memories.category, effectiveCategories));
 
-    const rows = this.db
-      .select()
-      .from(memories)
-      .where(and(...conditions))
-      .orderBy(desc(memories.updatedAt))
-      .limit(params.limit ?? 20)
-      .all();
+      if (params.query && params.query.trim().length > 0) {
+        conditions.push(like(memories.content, `%${params.query.trim()}%`));
+      }
 
-    return rows.map(mapMemoryRow);
+      const rows = this.db
+        .select()
+        .from(memories)
+        .where(and(...conditions))
+        .orderBy(desc(memories.updatedAt))
+        .limit(params.limit ?? 20)
+        .all();
+
+      return rows.map(mapMemoryRow);
+    });
   }
 
   async getStyleExamples(params: {
@@ -592,7 +697,7 @@ function resolveCategoriesForTask(
     const owner = this.resolveOwnerId(params.ownerId);
     const now = new Date().toISOString();
     const originalTrimmed = params.originalContent?.trim() ?? '';
-    const revisedTrimmed = params.revisedContent.trim();
+    const revisedTrimmed = requireNonEmptyContent(params.revisedContent, 'Revised content');
 
     const hasGenuineRevision =
       originalTrimmed.length > 0 && revisedTrimmed.length > 0 && originalTrimmed !== revisedTrimmed;
@@ -603,18 +708,33 @@ function resolveCategoriesForTask(
         category: 'writing_preference' as MemoryCategory,
         content: revisedTrimmed,
       };
-      const entry = this.insertMemoryWithDedupeAndContradictions({
-        owner,
-        category: explicitPref.category,
-        content: explicitPref.content,
-        confidence: 0.9,
-        source: 'user_explicit',
-        provenance: 'explicit_statement',
-        approvalStatus: 'pending',
-        eventMetadata: { taskCategory: params.taskCategory },
-      });
+      const prefContent = requireNonEmptyContent(explicitPref.content, 'Preference content');
+      const entry = runDb('saveUserFeedback', () =>
+        this.insertMemoryWithDedupeAndContradictions({
+          owner,
+          category: explicitPref.category,
+          content: prefContent,
+          confidence: 0.9,
+          source: 'user_explicit',
+          provenance: 'explicit_statement',
+          approvalStatus: 'pending',
+          eventMetadata: { taskCategory: params.taskCategory },
+        }),
+      );
       return { pendingMemory: entry };
     }
+
+    const inferred = params.extractedPreference
+      ? {
+          category: params.extractedPreference.category,
+          content: requireNonEmptyContent(params.extractedPreference.content, 'Preference content'),
+          confidence: 0.75,
+        }
+      : await this.extractor.extract({
+          taskCategory: params.taskCategory,
+          originalContent: originalTrimmed,
+          revisedContent: revisedTrimmed,
+        });
 
     const example: StyleExample = {
       id: randomUUID(),
@@ -626,63 +746,59 @@ function resolveCategoriesForTask(
       createdAt: now,
     };
 
-    this.db.insert(examples).values(example).run();
+    return runDb('saveUserFeedback', () =>
+      this.db.transaction((tx) => {
+        tx.insert(examples).values(example).run();
 
-    const inferred = params.extractedPreference
-      ? {
-          category: params.extractedPreference.category,
-          content: params.extractedPreference.content,
-          confidence: 0.75,
+        let pendingMemory: MemoryEntry | undefined;
+        if (inferred) {
+          pendingMemory = this.insertMemoryWithDedupeAndContradictions({
+            owner,
+            category: inferred.category,
+            content: inferred.content,
+            confidence: inferred.confidence,
+            source: 'user_correction',
+            provenance: 'inferred_from_edit',
+            approvalStatus: 'pending',
+            eventMetadata: { taskCategory: params.taskCategory, exampleId: example.id },
+          });
         }
-      : await this.extractor.extract({
-          taskCategory: params.taskCategory,
-          originalContent: originalTrimmed,
-          revisedContent: revisedTrimmed,
-        });
 
-    let pendingMemory: MemoryEntry | undefined;
-    if (inferred) {
-      pendingMemory = this.insertMemoryWithDedupeAndContradictions({
-        owner,
-        category: inferred.category,
-        content: inferred.content,
-        confidence: inferred.confidence,
-        source: 'user_correction',
-        provenance: 'inferred_from_edit',
-        approvalStatus: 'pending',
-        eventMetadata: { taskCategory: params.taskCategory, exampleId: example.id },
-      });
-    }
-
-    return { example, pendingMemory };
+        return { example, pendingMemory };
+      }),
+    );
   }
 
   async updateMemory(params: UpdateMemoryParams): Promise<MemoryEntry> {
     const owner = this.resolveOwnerId(params.ownerId);
-    return this.db.transaction((tx) => {
-      const row = tx
-        .select()
-        .from(memories)
-        .where(and(eq(memories.id, params.id), eq(memories.ownerId, owner)))
-        .limit(1)
-        .all()[0];
-      if (!row) {
-        throw new WebBridgeError('NOT_FOUND', `Memory entry ${params.id} not found`);
-      }
+    const trimmedContent =
+      params.content !== undefined ? requireNonEmptyContent(params.content) : undefined;
+    return runDb('updateMemory', () =>
+      this.db.transaction((tx) => {
+        const row = tx
+          .select()
+          .from(memories)
+          .where(and(eq(memories.id, params.id), eq(memories.ownerId, owner)))
+          .limit(1)
+          .all()[0];
+        if (!row) {
+          throw new WebBridgeError('NOT_FOUND', `Memory entry ${params.id} not found`);
+        }
 
-      const now = new Date().toISOString();
-      const updated: MemoryEntry = {
-        id: row.id,
-        ownerId: row.ownerId,
-        category: params.category ?? (row.category as MemoryCategory),
-        content: params.content !== undefined ? params.content.trim() : row.content,
-        confidence: row.confidence,
-        source: row.source as MemorySource,
-        provenance: row.provenance as MemoryProvenance,
-        approvalStatus: params.approvalStatus ?? (row.approvalStatus as ApprovalStatus),
-        createdAt: row.createdAt,
-        updatedAt: now,
-      };
+        const existing = mapMemoryRow(row);
+        const now = new Date().toISOString();
+        const updated: MemoryEntry = {
+          id: existing.id,
+          ownerId: existing.ownerId,
+          category: params.category ?? existing.category,
+          content: trimmedContent ?? existing.content,
+          confidence: existing.confidence,
+          source: existing.source,
+          provenance: existing.provenance,
+          approvalStatus: params.approvalStatus ?? existing.approvalStatus,
+          createdAt: existing.createdAt,
+          updatedAt: now,
+        };
 
       tx.update(memories)
         .set({
@@ -750,35 +866,38 @@ function resolveCategoriesForTask(
         .run();
 
       return updated;
-    });
+    }),
+    );
   }
 
   async deleteMemory(id: string, ownerId?: string): Promise<void> {
     const owner = this.resolveOwnerId(ownerId);
-    this.db.transaction((tx) => {
-      const existing = tx
-        .select()
-        .from(memories)
-        .where(and(eq(memories.id, id), eq(memories.ownerId, owner)))
-        .limit(1)
-        .all()[0];
-      if (!existing) {
-        throw new WebBridgeError('NOT_FOUND', `Memory entry ${id} not found`);
-      }
+    runDb('deleteMemory', () =>
+      this.db.transaction((tx) => {
+        const existing = tx
+          .select()
+          .from(memories)
+          .where(and(eq(memories.id, id), eq(memories.ownerId, owner)))
+          .limit(1)
+          .all()[0];
+        if (!existing) {
+          throw new WebBridgeError('NOT_FOUND', `Memory entry ${id} not found`);
+        }
 
-      const now = new Date().toISOString();
-      tx.delete(memories).where(and(eq(memories.id, id), eq(memories.ownerId, owner))).run();
-      tx.insert(memoryEvents)
-        .values({
-          id: randomUUID(),
-          ownerId: owner,
-          eventType: 'deleted',
-          memoryId: null,
-          metadataJson: JSON.stringify({ deletedMemoryId: id }),
-          createdAt: now,
-        })
-        .run();
-    });
+        const now = new Date().toISOString();
+        tx.delete(memories).where(and(eq(memories.id, id), eq(memories.ownerId, owner))).run();
+        tx.insert(memoryEvents)
+          .values({
+            id: randomUUID(),
+            ownerId: owner,
+            eventType: 'deleted',
+            memoryId: null,
+            metadataJson: JSON.stringify({ deletedMemoryId: id }),
+            createdAt: now,
+          })
+          .run();
+      }),
+    );
   }
 
   async updateStyleExample(params: {
@@ -787,45 +906,49 @@ function resolveCategoriesForTask(
     ownerId?: string;
   }): Promise<StyleExample> {
     const owner = this.resolveOwnerId(params.ownerId);
-    const existing = this.db
-      .select()
-      .from(examples)
-      .where(and(eq(examples.id, params.id), eq(examples.ownerId, owner)))
-      .limit(1)
-      .all()[0];
-    if (!existing) {
-      throw new WebBridgeError('NOT_FOUND', `Style example ${params.id} not found`);
-    }
+    return runDb('updateStyleExample', () => {
+      const existing = this.db
+        .select()
+        .from(examples)
+        .where(and(eq(examples.id, params.id), eq(examples.ownerId, owner)))
+        .limit(1)
+        .all()[0];
+      if (!existing) {
+        throw new WebBridgeError('NOT_FOUND', `Style example ${params.id} not found`);
+      }
 
-    this.db
-      .update(examples)
-      .set({ approvalStatus: params.approvalStatus })
-      .where(and(eq(examples.id, params.id), eq(examples.ownerId, owner)))
-      .run();
+      this.db
+        .update(examples)
+        .set({ approvalStatus: params.approvalStatus })
+        .where(and(eq(examples.id, params.id), eq(examples.ownerId, owner)))
+        .run();
 
-    return {
-      id: existing.id,
-      ownerId: existing.ownerId,
-      taskCategory: existing.taskCategory,
-      originalContent: existing.originalContent,
-      revisedContent: existing.revisedContent,
-      approvalStatus: params.approvalStatus,
-      createdAt: existing.createdAt,
-    };
+      return {
+        id: existing.id,
+        ownerId: existing.ownerId,
+        taskCategory: existing.taskCategory,
+        originalContent: existing.originalContent,
+        revisedContent: existing.revisedContent,
+        approvalStatus: params.approvalStatus,
+        createdAt: existing.createdAt,
+      };
+    });
   }
 
   async deleteStyleExample(id: string, ownerId?: string): Promise<void> {
     const owner = this.resolveOwnerId(ownerId);
-    const existing = this.db
-      .select()
-      .from(examples)
-      .where(and(eq(examples.id, id), eq(examples.ownerId, owner)))
-      .limit(1)
-      .all()[0];
-    if (!existing) {
-      throw new WebBridgeError('NOT_FOUND', `Style example ${id} not found`);
-    }
-    this.db.delete(examples).where(and(eq(examples.id, id), eq(examples.ownerId, owner))).run();
+    runDb('deleteStyleExample', () => {
+      const existing = this.db
+        .select()
+        .from(examples)
+        .where(and(eq(examples.id, id), eq(examples.ownerId, owner)))
+        .limit(1)
+        .all()[0];
+      if (!existing) {
+        throw new WebBridgeError('NOT_FOUND', `Style example ${id} not found`);
+      }
+      this.db.delete(examples).where(and(eq(examples.id, id), eq(examples.ownerId, owner))).run();
+    });
   }
 
   async listMemoryEvents(params?: {
@@ -834,51 +957,57 @@ function resolveCategoriesForTask(
     limit?: number;
   }): Promise<MemoryEvent[]> {
     const owner = this.resolveOwnerId(params?.ownerId);
-    const conditions = [eq(memoryEvents.ownerId, owner)];
-    if (params?.memoryId) {
-      conditions.push(eq(memoryEvents.memoryId, params.memoryId));
-    }
+    return runDb('listMemoryEvents', () => {
+      const conditions = [eq(memoryEvents.ownerId, owner)];
+      if (params?.memoryId) {
+        conditions.push(eq(memoryEvents.memoryId, params.memoryId));
+      }
 
-    const rows = this.db
-      .select()
-      .from(memoryEvents)
-      .where(and(...conditions))
-      .orderBy(desc(memoryEvents.createdAt))
-      .limit(params?.limit ?? 50)
-      .all();
+      const rows = this.db
+        .select()
+        .from(memoryEvents)
+        .where(and(...conditions))
+        .orderBy(desc(memoryEvents.createdAt))
+        .limit(params?.limit ?? 50)
+        .all();
 
-    return rows.map((row) => ({
-      id: row.id,
-      ownerId: row.ownerId,
-      eventType: row.eventType as MemoryEventType,
-      memoryId: row.memoryId ?? undefined,
-      metadata: row.metadataJson
-        ? (JSON.parse(row.metadataJson) as Record<string, unknown>)
-        : undefined,
-      createdAt: row.createdAt,
-    }));
+      return rows.map((row) => {
+        if (!VALID_MEMORY_EVENT_TYPES.has(row.eventType as MemoryEventType)) {
+          throw new WebBridgeError('DATABASE_ERROR', `Malformed memory event ${row.id}: invalid eventType`);
+        }
+        return {
+          id: row.id,
+          ownerId: row.ownerId,
+          eventType: row.eventType as MemoryEventType,
+          memoryId: row.memoryId ?? undefined,
+          metadata: parseJsonRecord(row.metadataJson, `memory_events(${row.id})`),
+          createdAt: row.createdAt,
+        };
+      });
+    });
   }
 
   async getMemoryOverview(ownerId?: string): Promise<MemoryOverview> {
     const owner = this.resolveOwnerId(ownerId);
     const profile = await this.getUserProfile(owner, { includeIdentity: true });
-    const approvedMemories = this.db
-      .select()
-      .from(memories)
-      .where(and(eq(memories.ownerId, owner), eq(memories.approvalStatus, 'approved')))
-      .orderBy(desc(memories.updatedAt))
-      .limit(50)
-      .all()
-      .map(mapMemoryRow);
-
-    const pendingMemories = this.db
-      .select()
-      .from(memories)
-      .where(and(eq(memories.ownerId, owner), eq(memories.approvalStatus, 'pending')))
-      .orderBy(desc(memories.createdAt))
-      .limit(50)
-      .all()
-      .map(mapMemoryRow);
+    const { approvedMemories, pendingMemories } = runDb('getMemoryOverview', () => ({
+      approvedMemories: this.db
+        .select()
+        .from(memories)
+        .where(and(eq(memories.ownerId, owner), eq(memories.approvalStatus, 'approved')))
+        .orderBy(desc(memories.updatedAt))
+        .limit(50)
+        .all()
+        .map(mapMemoryRow),
+      pendingMemories: this.db
+        .select()
+        .from(memories)
+        .where(and(eq(memories.ownerId, owner), eq(memories.approvalStatus, 'pending')))
+        .orderBy(desc(memories.createdAt))
+        .limit(50)
+        .all()
+        .map(mapMemoryRow),
+    }));
 
     const savedExamples = await this.getStyleExamples({ ownerId: owner, limit: 20, includeAll: true });
 

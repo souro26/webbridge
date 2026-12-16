@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+import { WebBridgeError } from '@webbridge/shared';
 import * as schema from './schema.js';
 
 export type WebBridgeDatabase = BetterSQLite3Database<typeof schema>;
@@ -20,21 +21,44 @@ export function resolveDefaultMigrationsFolder(): string {
 }
 
 export function openDatabase(dbPath: string): DatabaseHandle {
-  if (dbPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  let sqlite: Database.Database | undefined;
+  try {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+
+    sqlite = new Database(dbPath);
+    sqlite.pragma('busy_timeout = 5000');
+    sqlite.pragma('journal_mode = WAL');
+    sqlite.pragma('foreign_keys = ON');
+
+    const db = drizzle(sqlite, { schema });
+
+    return {
+      db,
+      sqlite,
+      close: () => {
+        if (sqlite?.open) {
+          sqlite.close();
+        }
+      },
+    };
+  } catch (error) {
+    if (sqlite?.open) {
+      try {
+        sqlite.close();
+      } catch {
+        // Ignore close failure while unwinding open error.
+      }
+    }
+    if (error instanceof WebBridgeError) {
+      throw error;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new WebBridgeError('DATABASE_ERROR', `Failed to open SQLite database: ${message}`, {
+      cause: error,
+    });
   }
-
-  const sqlite = new Database(dbPath);
-  sqlite.pragma('journal_mode = WAL');
-  sqlite.pragma('foreign_keys = ON');
-
-  const db = drizzle(sqlite, { schema });
-
-  return {
-    db,
-    sqlite,
-    close: () => sqlite.close(),
-  };
 }
 
 export function initializeDatabase(
@@ -43,6 +67,17 @@ export function initializeDatabase(
 ): DatabaseHandle {
   const handle = openDatabase(dbPath);
   const migrationsFolder = options?.migrationsFolder ?? resolveDefaultMigrationsFolder();
-  migrate(handle.db, { migrationsFolder });
-  return handle;
+  try {
+    migrate(handle.db, { migrationsFolder });
+    return handle;
+  } catch (error) {
+    handle.close();
+    if (error instanceof WebBridgeError) {
+      throw error;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new WebBridgeError('DATABASE_ERROR', `Failed to migrate SQLite database: ${message}`, {
+      cause: error,
+    });
+  }
 }
