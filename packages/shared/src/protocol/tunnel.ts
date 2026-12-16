@@ -144,11 +144,14 @@ export function buildChallengeSigningTranscript(params: {
   ]);
 }
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
 export function parseTunnelMessage(
-  raw: string | Buffer,
+  raw: string | Uint8Array,
   maxFrameBytes = DEFAULT_TUNNEL_MAX_FRAME_BYTES,
 ): TunnelWireMessage {
-  const byteLength = typeof raw === 'string' ? Buffer.byteLength(raw, 'utf8') : raw.byteLength;
+  const byteLength = typeof raw === 'string' ? textEncoder.encode(raw).byteLength : raw.byteLength;
   if (byteLength > maxFrameBytes) {
     throw new WebBridgeError(
       'VALIDATION_ERROR',
@@ -158,7 +161,8 @@ export function parseTunnelMessage(
 
   let parsedJson: unknown;
   try {
-    parsedJson = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));
+    const text = typeof raw === 'string' ? raw : textDecoder.decode(raw);
+    parsedJson = JSON.parse(text);
   } catch {
     throw new WebBridgeError('VALIDATION_ERROR', 'Tunnel frame is not valid JSON');
   }

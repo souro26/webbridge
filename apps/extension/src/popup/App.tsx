@@ -9,6 +9,14 @@ import {
 } from '../shared/bridgeStatus';
 import { SecurityControls } from '../shared/SecurityControls';
 
+interface RemoteGatewayStatusView {
+  state: 'unpaired' | 'pairing' | 'connecting' | 'connected' | 'reconnecting' | 'error';
+  gatewayUrl: string | null;
+  deviceId: string | null;
+  userId: string | null;
+  lastError: string | null;
+}
+
 export function App() {
   const [status, setStatus] = useState<BridgeStatus>(DEFAULT_BRIDGE_STATUS);
   const [portInput, setPortInput] = useState('37412');
@@ -18,6 +26,15 @@ export function App() {
   );
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [copiedNotice, setCopiedNotice] = useState(false);
+  const [remoteStatus, setRemoteStatus] = useState<RemoteGatewayStatusView>({
+    state: 'unpaired',
+    gatewayUrl: null,
+    deviceId: null,
+    userId: null,
+    lastError: null,
+  });
+  const [gatewayUrlInput, setGatewayUrlInput] = useState('http://127.0.0.1:8787');
+  const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
 
   const applyStatus = (next: BridgeStatus) => {
     setStatus(next);
@@ -31,18 +48,52 @@ export function App() {
     chrome.runtime.sendMessage({ type: 'get_bridge_status' }, (reply?: BridgeStatus) => {
       if (reply) applyStatus(reply);
     });
+    chrome.runtime.sendMessage({ type: 'remote_gateway_status' }, (reply?: RemoteGatewayStatusView) => {
+      if (reply) {
+        setRemoteStatus(reply);
+        if (reply.gatewayUrl) setGatewayUrlInput(reply.gatewayUrl);
+      }
+    });
   };
 
   useEffect(() => {
     refreshStatus();
-    const listener = (message: { type?: string; status?: BridgeStatus }) => {
+    const listener = (message: {
+      type?: string;
+      status?: BridgeStatus | RemoteGatewayStatusView;
+    }) => {
       if (message?.type === 'bridge_status_changed' && message.status) {
-        applyStatus(message.status);
+        applyStatus(message.status as BridgeStatus);
+      }
+      if (message?.type === 'remote_gateway_status_changed' && message.status) {
+        setRemoteStatus(message.status as RemoteGatewayStatusView);
       }
     };
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
   }, []);
+
+  const handlePairRemoteGateway = () => {
+    setRemoteNotice('Opening browser approval tab...');
+    chrome.runtime.sendMessage(
+      { type: 'remote_gateway_pair', gatewayUrl: gatewayUrlInput },
+      (reply?: { ok: boolean; error?: string }) => {
+        if (reply?.ok) {
+          setRemoteNotice('Paired and connected directly to Gateway!');
+        } else {
+          setRemoteNotice(reply?.error ?? 'Pairing failed');
+        }
+        refreshStatus();
+      },
+    );
+  };
+
+  const handleUnpairRemoteGateway = () => {
+    chrome.runtime.sendMessage({ type: 'remote_gateway_unpair' }, () => {
+      setRemoteNotice('Disconnected from remote Gateway.');
+      refreshStatus();
+    });
+  };
 
   const handleSaveSettings = () => {
     const port = Number(portInput) || 37412;
@@ -182,6 +233,55 @@ export function App() {
       <div style={{ marginTop: 12 }}>
         <SecurityControls />
       </div>
+
+      <details
+        style={{ marginTop: 12 }}
+        open={remoteStatus.state === 'connected' || remoteStatus.state === 'pairing'}
+      >
+        <summary style={{ cursor: 'pointer', fontWeight: 600, marginBottom: 6 }}>
+          Cloud AI Direct Connect ({remoteStatus.state})
+        </summary>
+        <p style={{ margin: '0 0 6px', fontSize: 12, color: '#444' }}>
+          Connect Claude.ai or ChatGPT Web directly without running a local Node daemon.
+        </p>
+        <label style={{ display: 'grid', gap: 4, marginBottom: 6, fontSize: 12 }}>
+          <span>Gateway URL</span>
+          <input
+            type="url"
+            value={gatewayUrlInput}
+            onChange={(e) => setGatewayUrlInput(e.target.value)}
+            placeholder="https://mcp.yourapp.com"
+            style={{ padding: '4px 6px' }}
+          />
+        </label>
+        <div style={{ display: 'flex', gap: 8, marginBottom: 6 }}>
+          <button
+            type="button"
+            onClick={handlePairRemoteGateway}
+            disabled={remoteStatus.state === 'pairing'}
+          >
+            {remoteStatus.state === 'connected' ? 'Re-pair' : 'Pair & Connect'}
+          </button>
+          {remoteStatus.state !== 'unpaired' && (
+            <button type="button" onClick={handleUnpairRemoteGateway}>
+              Disconnect
+            </button>
+          )}
+        </div>
+        {remoteStatus.state === 'connected' && remoteStatus.gatewayUrl && (
+          <p style={{ margin: '0 0 4px', fontSize: 11, color: '#047857' }}>
+            MCP Endpoint: <code>{remoteStatus.gatewayUrl}/mcp</code>
+          </p>
+        )}
+        {remoteStatus.lastError && (
+          <p style={{ margin: '0 0 4px', fontSize: 11, color: '#b91c1c' }} role="alert">
+            {remoteStatus.lastError}
+          </p>
+        )}
+        {remoteNotice && (
+          <p style={{ margin: 0, fontSize: 11, color: '#374151' }}>{remoteNotice}</p>
+        )}
+      </details>
     </main>
   );
 }

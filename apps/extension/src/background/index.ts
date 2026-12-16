@@ -21,6 +21,9 @@ import {
   type BridgeSettings,
   type SocketLike,
 } from './connectionManager';
+import { IndexedDbMemoryRepository } from './indexedDbMemory';
+import { ExtensionMcpDispatcher } from './mcpDispatcher';
+import { ExtensionRemoteGatewayClient } from './remoteGatewayClient';
 import { DEFAULT_SITE_PERMISSION_CONFIG, SitePermissionManager } from './sitePermissions';
 
 const DEFAULT_PORT = 37412;
@@ -913,6 +916,58 @@ async function handleBridgeRequest(ws: WebSocket, req: BridgeRequestMessage): Pr
   }
 }
 
+const extensionMemoryRepo = new IndexedDbMemoryRepository();
+
+function invokeExtensionBrowserAction(
+  action: BridgeRequestMessage['action'],
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const reqId = crypto.randomUUID();
+    const virtualSocket: SocketLike = {
+      readyState: 1,
+      send(raw: string) {
+        const parsed = JSON.parse(raw) as BridgeResponseMessage;
+        if (parsed.ok) {
+          resolve((parsed.payload ?? {}) as Record<string, unknown>);
+        } else {
+          reject(
+            new WebBridgeError(
+              parsed.error?.code ?? 'EXTENSION_ERROR',
+              parsed.error?.message ?? 'Browser action failed',
+            ),
+          );
+        }
+      },
+      close() {},
+      addEventListener() {},
+    };
+    void handleBridgeRequest(virtualSocket as unknown as WebSocket, {
+      requestId: reqId,
+      correlationId: reqId,
+      type: 'request',
+      timestamp: new Date().toISOString(),
+      action,
+      payload,
+    });
+  });
+}
+
+const mcpDispatcher = new ExtensionMcpDispatcher(
+  invokeExtensionBrowserAction,
+  extensionMemoryRepo,
+);
+
+const remoteGatewayClient = new ExtensionRemoteGatewayClient(
+  mcpDispatcher,
+  (remoteStatus) => {
+    chrome.runtime.sendMessage({ type: 'remote_gateway_status_changed', status: remoteStatus }).catch(() => {
+      // UI may be closed.
+    });
+  },
+  () => chrome.runtime.getManifest().version,
+);
+
 const connectionManager = new BridgeConnectionManager({
   getSettings,
   createSocket: (url) => new WebSocket(url),
@@ -933,23 +988,155 @@ const connectionManager = new BridgeConnectionManager({
 
 chrome.runtime.onInstalled.addListener(() => {
   void connectionManager.connect();
+  void remoteGatewayClient.init();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void connectionManager.connect();
+  void remoteGatewayClient.init();
 });
 
 chrome.runtime.onSuspend?.addListener(() => {
   connectionManager.dispose();
+  remoteGatewayClient.dispose();
 });
 
 chrome.alarms?.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM_NAME) {
     connectionManager.onKeepaliveAlarm();
+  } else {
+    remoteGatewayClient.onKeepaliveAlarm(alarm.name);
   }
 });
 
+async function handleLocalIndexedDbMemoryRequest(
+  action: string,
+  payload: Record<string, unknown>,
+): Promise<{ ok: true; payload: Record<string, unknown> } | { ok: false; error: { code: ErrorCode; message: string } }> {
+  try {
+    switch (action) {
+      case 'memory_overview':
+        return { ok: true, payload: (await extensionMemoryRepo.getMemoryOverview()) as unknown as Record<string, unknown> };
+      case 'memory_save_feedback': {
+        const res = await extensionMemoryRepo.saveUserFeedback({
+          taskCategory: String(payload.taskCategory ?? 'writing'),
+          originalContent: typeof payload.originalContent === 'string' ? payload.originalContent : undefined,
+          revisedContent: String(payload.revisedContent ?? ''),
+        });
+        return { ok: true, payload: res as unknown as Record<string, unknown> };
+      }
+      case 'memory_update': {
+        const updated = await extensionMemoryRepo.updateMemory({
+          id: String(payload.id ?? ''),
+          content: typeof payload.content === 'string' ? payload.content : undefined,
+          approvalStatus:
+            payload.approvalStatus === 'approved' || payload.approvalStatus === 'rejected' || payload.approvalStatus === 'pending'
+              ? payload.approvalStatus
+              : undefined,
+        });
+        return { ok: true, payload: { memory: updated } };
+      }
+      case 'memory_delete':
+        await extensionMemoryRepo.deleteMemory(String(payload.id ?? ''));
+        return { ok: true, payload: { deleted: true } };
+      case 'example_update': {
+        const example = await extensionMemoryRepo.updateStyleExample({
+          id: String(payload.id ?? ''),
+          approvalStatus:
+            payload.approvalStatus === 'approved' || payload.approvalStatus === 'rejected'
+              ? payload.approvalStatus
+              : 'pending',
+        });
+        return { ok: true, payload: { example } };
+      }
+      case 'example_delete':
+        await extensionMemoryRepo.deleteStyleExample(String(payload.id ?? ''));
+        return { ok: true, payload: { deleted: true } };
+      case 'profile_upsert': {
+        const profile = await extensionMemoryRepo.upsertUserProfile({
+          displayName: payload.displayName as string | null | undefined,
+          professionalBackground: payload.professionalBackground as string | null | undefined,
+          writingStyle: payload.writingStyle as string | null | undefined,
+          tone: payload.tone as string | null | undefined,
+          formattingPreferences: payload.formattingPreferences as string | null | undefined,
+        });
+        return { ok: true, payload: { profile } };
+      }
+      case 'profile_delete':
+        await extensionMemoryRepo.deleteUserProfile();
+        return { ok: true, payload: { deleted: true } };
+      default:
+        return { ok: false, error: { code: 'VALIDATION_ERROR', message: `Unsupported memory action: ${action}` } };
+    }
+  } catch (err) {
+    if (err instanceof WebBridgeError) {
+      return { ok: false, error: { code: err.code, message: err.message } };
+    }
+    return { ok: false, error: { code: 'DATABASE_ERROR', message: err instanceof Error ? err.message : 'Memory error' } };
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
+  // Content-script edit-capture message: permitted only from matching extension ID on allowed site origins.
+  if (message?.type === 'capture_edit_feedback' && sender.id === chrome.runtime.id && sender.tab?.url) {
+    const tabUrl = sender.tab.url;
+    void ensureSiteAccess(tabUrl).then((access) => {
+      if (!access.ok) {
+        sendReply({
+          ok: false,
+          error: { code: 'PERMISSION_DENIED', message: access.message },
+        });
+        return;
+      }
+      const originalContent =
+        typeof message.originalContent === 'string' ? message.originalContent.trim() : '';
+      const revisedContent =
+        typeof message.revisedContent === 'string' ? message.revisedContent.trim() : '';
+      const taskCategory =
+        typeof message.taskCategory === 'string' && message.taskCategory.trim()
+          ? message.taskCategory.trim()
+          : 'writing';
+      if (
+        !originalContent ||
+        !revisedContent ||
+        originalContent === revisedContent ||
+        originalContent.length > 10_000 ||
+        revisedContent.length > 10_000
+      ) {
+        sendReply({
+          ok: false,
+          error: { code: 'VALIDATION_ERROR', message: 'Invalid edit feedback payload' },
+        });
+        return;
+      }
+      if (connectionManager.getStatus().authenticated) {
+        void connectionManager
+          .forwardClientRequest('memory_save_feedback', {
+            taskCategory,
+            originalContent,
+            revisedContent,
+          })
+          .then((res) => sendReply(res))
+          .catch((err) =>
+            sendReply({
+              ok: false,
+              error: {
+                code: 'TRANSPORT_DISCONNECTED',
+                message: err instanceof Error ? err.message : 'Bridge disconnected',
+              },
+            }),
+          );
+      } else {
+        void handleLocalIndexedDbMemoryRequest('memory_save_feedback', {
+          taskCategory,
+          originalContent,
+          revisedContent,
+        }).then((res) => sendReply(res));
+      }
+    });
+    return true;
+  }
+
   // Security boundary: only accept privileged extension UI messages from extension-origin pages,
   // never from content scripts running in http/https webpages.
   const extensionOriginPrefix = chrome.runtime.getURL('');
@@ -1035,43 +1222,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
     return true;
   }
 
-  if (message?.type === 'capture_edit_feedback') {
-    const tabUrl = sender.tab?.url;
-    void ensureSiteAccess(tabUrl).then((access) => {
-      if (!access.ok) {
-        sendReply({
-          ok: false,
-          error: { code: 'PERMISSION_DENIED', message: access.message },
-        });
-        return;
-      }
-      const originalContent =
-        typeof message.originalContent === 'string' ? message.originalContent.trim() : '';
-      const revisedContent =
-        typeof message.revisedContent === 'string' ? message.revisedContent.trim() : '';
-      const taskCategory =
-        typeof message.taskCategory === 'string' && message.taskCategory.trim()
-          ? message.taskCategory.trim()
-          : 'writing';
-      if (
-        !originalContent ||
-        !revisedContent ||
-        originalContent === revisedContent ||
-        originalContent.length > 10_000 ||
-        revisedContent.length > 10_000
-      ) {
-        sendReply({
-          ok: false,
-          error: { code: 'VALIDATION_ERROR', message: 'Invalid edit feedback payload' },
-        });
-        return;
-      }
+  if (message?.type === 'remote_gateway_status') {
+    sendReply(remoteGatewayClient.getStatus());
+    return true;
+  }
+
+  if (message?.type === 'remote_gateway_pair') {
+    const gatewayUrl = typeof message.gatewayUrl === 'string' ? message.gatewayUrl : '';
+    const deviceName = typeof message.deviceName === 'string' ? message.deviceName : undefined;
+    void remoteGatewayClient
+      .pairAndConnect(gatewayUrl, deviceName)
+      .then((binding) => sendReply({ ok: true, binding }))
+      .catch((err) =>
+        sendReply({ ok: false, error: err instanceof Error ? err.message : 'Pairing failed' }),
+      );
+    return true;
+  }
+
+  if (message?.type === 'remote_gateway_unpair') {
+    void remoteGatewayClient.unpair().then(() => sendReply({ ok: true }));
+    return true;
+  }
+
+  if (message?.type === 'remote_gateway_reconnect') {
+    void remoteGatewayClient.connect().then(() => sendReply({ ok: true }));
+    return true;
+  }
+
+  if (message?.type === 'bridge_memory_request') {
+    const parsedAction = ClientMemoryActionSchema.safeParse(message.action);
+    if (!parsedAction.success) {
+      sendReply({ ok: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid memory action' } });
+      return true;
+    }
+    const payload = (message.payload as Record<string, unknown>) ?? {};
+    if (connectionManager.getStatus().authenticated) {
       void connectionManager
-        .forwardClientRequest('memory_save_feedback', {
-          taskCategory,
-          originalContent,
-          revisedContent,
-        })
+        .forwardClientRequest(parsedAction.data, payload)
         .then((res) => sendReply(res))
         .catch((err) =>
           sendReply({
@@ -1082,28 +1269,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
             },
           }),
         );
-    });
-    return true;
-  }
-
-  if (message?.type === 'bridge_memory_request') {
-    const parsedAction = ClientMemoryActionSchema.safeParse(message.action);
-    if (!parsedAction.success) {
-      sendReply({ ok: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid memory action' } });
-      return true;
-    }
-    void connectionManager
-      .forwardClientRequest(parsedAction.data, (message.payload as Record<string, unknown>) ?? {})
-      .then((res) => sendReply(res))
-      .catch((err) =>
-        sendReply({
-          ok: false,
-          error: {
-            code: 'TRANSPORT_DISCONNECTED',
-            message: err instanceof Error ? err.message : 'Bridge disconnected',
-          },
-        }),
+    } else {
+      void handleLocalIndexedDbMemoryRequest(parsedAction.data, payload).then((res) =>
+        sendReply(res),
       );
+    }
     return true;
   }
 
@@ -1111,3 +1281,4 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
 });
 
 void connectionManager.connect();
+void remoteGatewayClient.init();

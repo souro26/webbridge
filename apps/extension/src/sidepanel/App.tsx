@@ -61,7 +61,23 @@ export function App() {
     chrome.runtime.sendMessage({ type: 'get_bridge_status' }, async (reply?: BridgeStatus) => {
       if (reply) setStatus(reply);
       if (!reply?.authenticated) {
-        setOverview(null);
+        // Also allow local IndexedDB Style Memory when running in Extension-Direct mode
+        chrome.runtime.sendMessage(
+          { type: 'remote_gateway_status' },
+          async (remote?: { state?: string }) => {
+            if (remote?.state === 'connected' || remote?.state === 'connecting' || remote?.state === 'reconnecting') {
+              try {
+                const data = await sendMemoryRequest<MemoryOverview>('memory_overview');
+                setOverview(data);
+                setError(null);
+              } catch {
+                setOverview(null);
+              }
+            } else {
+              setOverview(null);
+            }
+          },
+        );
         return;
       }
       try {
