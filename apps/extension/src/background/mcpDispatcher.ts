@@ -7,14 +7,17 @@ import {
   BrowserNewWindowInputSchema,
   BrowserScreenshotInputSchema,
   BrowserTypeInputSchema,
+  DeleteContextSnapshotInputSchema,
   DeleteMemoryInputSchema,
   DeleteStyleExampleInputSchema,
   DeleteUserProfileInputSchema,
   GetRelevantContextInputSchema,
   GetStyleExamplesInputSchema,
   GetUserProfileInputSchema,
+  SaveContextSnapshotInputSchema,
   SavePreferenceInputSchema,
   SaveUserFeedbackInputSchema,
+  SearchContextInputSchema,
   UpdateMemoryInputSchema,
   UpsertUserProfileInputSchema,
   WebBridgeError,
@@ -264,6 +267,43 @@ const TOOL_SPECS: McpToolSpec[] = [
     description: 'Delete the local user profile.',
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'save_context_snapshot',
+    description: 'Save a compact structured summary of decisions, debugging context, or session takeaways locally for cross-tool retrieval.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', enum: ['claude', 'chatgpt', 'cursor', 'claude_code', 'browser', 'manual'], default: 'manual' },
+        project: { type: 'string' },
+        title: { type: 'string', minLength: 1 },
+        summary: { type: 'string', minLength: 1 },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['title', 'summary'],
+    },
+  },
+  {
+    name: 'search_context',
+    description: 'Search locally stored compact context snapshots across coding agents, web chats, and browser sessions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        project: { type: 'string' },
+        source: { type: 'string', enum: ['claude', 'chatgpt', 'cursor', 'claude_code', 'browser', 'manual'] },
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 15 },
+      },
+    },
+  },
+  {
+    name: 'delete_context_snapshot',
+    description: 'Delete a locally stored context snapshot by ID.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', minLength: 1 } },
+      required: ['id'],
+    },
+  },
 ];
 
 export type BrowserActionInvoker = (
@@ -484,6 +524,21 @@ export class ExtensionMcpDispatcher {
           DeleteUserProfileInputSchema.parse(rawArgs);
           await this.memoryRepo.deleteUserProfile();
           return textResult({ deleted: true });
+        }
+        case 'save_context_snapshot': {
+          const parsed = SaveContextSnapshotInputSchema.parse(rawArgs);
+          const snapshot = await this.memoryRepo.saveContextSnapshot(parsed);
+          return textResult({ snapshot });
+        }
+        case 'search_context': {
+          const parsed = SearchContextInputSchema.parse(rawArgs);
+          const snapshots = await this.memoryRepo.searchContextSnapshots(parsed);
+          return textResult({ snapshots });
+        }
+        case 'delete_context_snapshot': {
+          const parsed = DeleteContextSnapshotInputSchema.parse(rawArgs);
+          await this.memoryRepo.deleteContextSnapshot(parsed.id);
+          return textResult({ deleted: true, id: parsed.id });
         }
         default:
           return {

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import type {
   BridgeStatus,
   ClientMemoryAction,
+  ContextSnapshot,
+  ContextSource,
   MemoryEntry,
   StyleExample,
   UserProfile,
@@ -57,6 +59,30 @@ export function App() {
   const [formattingInput, setFormattingInput] = useState('');
   const [profileNotice, setProfileNotice] = useState<string | null>(null);
 
+  const [snapshots, setSnapshots] = useState<ContextSnapshot[]>([]);
+  const [contextSearch, setContextSearch] = useState('');
+  const [ctxProject, setCtxProject] = useState('');
+  const [ctxTitle, setCtxTitle] = useState('');
+  const [ctxSummary, setCtxSummary] = useState('');
+  const [ctxSource, setCtxSource] = useState<ContextSource>('manual');
+
+  const loadVaultData = useCallback(async (searchQuery = contextSearch) => {
+    const [data, ctxRes] = await Promise.all([
+      sendMemoryRequest<MemoryOverview>('memory_overview'),
+      sendMemoryRequest<{ snapshots: ContextSnapshot[] }>('context_list', {
+        ...(searchQuery.trim() ? { query: searchQuery.trim() } : {}),
+      }).catch(() => ({ snapshots: [] })),
+    ]);
+    setOverview(data);
+    setSnapshots(ctxRes.snapshots ?? []);
+    setDisplayNameInput(data.profile?.displayName ?? '');
+    setBackgroundInput(data.profile?.professionalBackground ?? '');
+    setWritingStyleInput(data.profile?.writingStyle ?? '');
+    setToneInput(data.profile?.tone ?? '');
+    setFormattingInput(data.profile?.formattingPreferences ?? '');
+    setError(null);
+  }, [contextSearch]);
+
   const loadAll = useCallback(async () => {
     chrome.runtime.sendMessage({ type: 'get_bridge_status' }, async (reply?: BridgeStatus) => {
       if (reply) setStatus(reply);
@@ -67,33 +93,26 @@ export function App() {
           async (remote?: { state?: string }) => {
             if (remote?.state === 'connected' || remote?.state === 'connecting' || remote?.state === 'reconnecting') {
               try {
-                const data = await sendMemoryRequest<MemoryOverview>('memory_overview');
-                setOverview(data);
-                setError(null);
+                await loadVaultData();
               } catch {
                 setOverview(null);
+                setSnapshots([]);
               }
             } else {
               setOverview(null);
+              setSnapshots([]);
             }
           },
         );
         return;
       }
       try {
-        const data = await sendMemoryRequest<MemoryOverview>('memory_overview');
-        setOverview(data);
-        setDisplayNameInput(data.profile?.displayName ?? '');
-        setBackgroundInput(data.profile?.professionalBackground ?? '');
-        setWritingStyleInput(data.profile?.writingStyle ?? '');
-        setToneInput(data.profile?.tone ?? '');
-        setFormattingInput(data.profile?.formattingPreferences ?? '');
-        setError(null);
+        await loadVaultData();
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load memory');
       }
     });
-  }, []);
+  }, [loadVaultData]);
 
   useEffect(() => {
     void loadAll();
@@ -203,6 +222,32 @@ export function App() {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save example');
+    }
+  };
+
+  const handleSaveContextSnapshot = async () => {
+    if (!ctxTitle.trim() || !ctxSummary.trim()) return;
+    try {
+      await sendMemoryRequest('context_save', {
+        source: ctxSource,
+        ...(ctxProject.trim() ? { project: ctxProject.trim() } : {}),
+        title: ctxTitle.trim(),
+        summary: ctxSummary.trim(),
+      });
+      setCtxTitle('');
+      setCtxSummary('');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save context snapshot');
+    }
+  };
+
+  const handleDeleteContextSnapshot = async (id: string) => {
+    try {
+      await sendMemoryRequest('context_delete', { id });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete context snapshot');
     }
   };
 
@@ -316,9 +361,100 @@ export function App() {
             <h2 style={{ fontSize: 14, margin: '0 0 6px' }}>Overview</h2>
             <div style={{ fontSize: 12, color: '#444' }}>
               Approved: <strong>{overview.approvedMemories.length}</strong> · Pending:{' '}
-              <strong>{overview.pendingMemories.length}</strong> · Examples:{' '}
+              <strong>{overview.pendingMemories.length}</strong> · Context Snapshots:{' '}
+              <strong>{snapshots.length}</strong> · Examples:{' '}
               <strong>{overview.examples.length}</strong>
             </div>
+          </section>
+
+          <section style={{ marginTop: 14, border: '1px solid #dbeafe', background: '#f8fafc', borderRadius: 6, padding: 10 }}>
+            <h2 style={{ fontSize: 14, margin: '0 0 4px' }}>Context Vault (Cross-Tool Memory)</h2>
+            <p style={{ fontSize: 11, color: '#475569', margin: '0 0 8px' }}>
+              Compact project decisions and session takeaways shared locally across Claude, ChatGPT, Claude Code, and Cursor.
+            </p>
+            <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+              <input
+                type="search"
+                value={contextSearch}
+                onChange={(e) => setContextSearch(e.target.value)}
+                placeholder="Search context by project or keyword..."
+                style={{ flex: 1, padding: '4px 6px' }}
+              />
+              <button type="button" onClick={() => void loadVaultData(contextSearch)}>
+                Search
+              </button>
+            </div>
+            {snapshots.length === 0 ? (
+              <p style={{ color: '#64748b', fontSize: 12, margin: '0 0 8px' }}>
+                No context snapshots yet. Agents can call save_context_snapshot or add one below.
+              </p>
+            ) : (
+              <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 8px' }}>
+                {snapshots.map((snap) => (
+                  <li
+                    key={snap.id}
+                    style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 6, padding: 8, marginBottom: 6 }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: '#64748b' }}>
+                      <span>
+                        {snap.source}
+                        {snap.project ? ` · ${snap.project}` : ''}
+                      </span>
+                      <button type="button" onClick={() => void handleDeleteContextSnapshot(snap.id)}>
+                        Delete
+                      </button>
+                    </div>
+                    <div style={{ fontWeight: 600, fontSize: 12, marginTop: 2 }}>{snap.title}</div>
+                    <div style={{ fontSize: 12, color: '#334155', marginTop: 2 }}>{snap.summary}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <details>
+              <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
+                + Save Context Snapshot
+              </summary>
+              <div style={{ display: 'grid', gap: 6, marginTop: 6 }}>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <select
+                    value={ctxSource}
+                    onChange={(e) => setCtxSource(e.target.value as ContextSource)}
+                    style={{ padding: '4px 6px' }}
+                  >
+                    <option value="manual">manual</option>
+                    <option value="claude">claude</option>
+                    <option value="chatgpt">chatgpt</option>
+                    <option value="cursor">cursor</option>
+                    <option value="claude_code">claude_code</option>
+                    <option value="browser">browser</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={ctxProject}
+                    onChange={(e) => setCtxProject(e.target.value)}
+                    placeholder="Project (optional)"
+                    style={{ flex: 1, padding: '4px 6px' }}
+                  />
+                </div>
+                <input
+                  type="text"
+                  value={ctxTitle}
+                  onChange={(e) => setCtxTitle(e.target.value)}
+                  placeholder="Title (e.g. Auth architecture decision)"
+                  style={{ padding: '4px 6px' }}
+                />
+                <textarea
+                  rows={2}
+                  value={ctxSummary}
+                  onChange={(e) => setCtxSummary(e.target.value)}
+                  placeholder="Compact summary of key decisions or takeaways..."
+                  style={{ padding: '4px 6px' }}
+                />
+                <button type="button" onClick={() => void handleSaveContextSnapshot()}>
+                  Save Context
+                </button>
+              </div>
+            </details>
           </section>
 
           <section style={{ marginTop: 14, border: '1px solid #e5e7eb', borderRadius: 6, padding: 10 }}>

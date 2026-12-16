@@ -66,3 +66,17 @@ export interface MemoryEvent {
   metadata?: Record<string, unknown>;
   createdAt: string;
 }
+
+export type ContextSource = 'claude' | 'chatgpt' | 'cursor' | 'claude_code' | 'browser' | 'manual';
+
+export interface ContextSnapshot {
+  id: string;
+  ownerId: string;
+  source: ContextSource;
+  project?: string;
+  title: string;
+  summary: string;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+}

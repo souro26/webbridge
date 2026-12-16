@@ -5,6 +5,8 @@ import {
   VALID_MEMORY_CATEGORIES,
   WebBridgeError,
   type ApprovalStatus,
+  type ContextSnapshot,
+  type ContextSource,
   type MemoryCategory,
   type MemoryEntry,
   type StyleExample,
@@ -12,10 +14,11 @@ import {
 } from '@webbridge/shared';
 
 const DB_NAME = 'webbridge-memory-v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_MEMORIES = 'memories';
 const STORE_EXAMPLES = 'examples';
 const STORE_PROFILES = 'profiles';
+const STORE_CONTEXT = 'context_snapshots';
 
 export const DEFAULT_EXTENSION_OWNER_ID = 'local-owner';
 
@@ -41,6 +44,10 @@ function openMemoryDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_PROFILES)) {
         db.createObjectStore(STORE_PROFILES, { keyPath: 'ownerId' });
+      }
+      if (!db.objectStoreNames.contains(STORE_CONTEXT)) {
+        const ctxStore = db.createObjectStore(STORE_CONTEXT, { keyPath: 'id' });
+        ctxStore.createIndex('ownerId', 'ownerId', { unique: false });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -454,6 +461,89 @@ export class IndexedDbMemoryRepository {
         .slice(0, 50);
       const examples = await this.getStyleExamples({ ownerId, limit: 20, includeAll: true });
       return { profile, approvedMemories, pendingMemories, examples };
+    } finally {
+      db.close();
+    }
+  }
+
+  async saveContextSnapshot(params: {
+    ownerId?: string;
+    source: ContextSource;
+    project?: string;
+    title: string;
+    summary: string;
+    tags?: string[];
+  }): Promise<ContextSnapshot> {
+    const owner = params.ownerId?.trim() || this.defaultOwnerId;
+    const title = requireNonEmpty(params.title, 'Context title');
+    const summary = requireNonEmpty(params.summary, 'Context summary');
+    const project = params.project?.trim() || undefined;
+    const tags = Array.from(
+      new Set((params.tags ?? []).map((t) => t.trim()).filter((t) => t.length > 0)),
+    );
+    const now = new Date().toISOString();
+    const entry: ContextSnapshot = {
+      id: crypto.randomUUID(),
+      ownerId: owner,
+      source: params.source,
+      ...(project ? { project } : {}),
+      title,
+      summary,
+      tags,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const db = await openMemoryDb();
+    try {
+      await idbPut(db, STORE_CONTEXT, entry);
+      return entry;
+    } finally {
+      db.close();
+    }
+  }
+
+  async searchContextSnapshots(params?: {
+    ownerId?: string;
+    query?: string;
+    project?: string;
+    source?: ContextSource;
+    limit?: number;
+  }): Promise<ContextSnapshot[]> {
+    const owner = params?.ownerId?.trim() || this.defaultOwnerId;
+    const queryLower = params?.query?.trim().toLowerCase() ?? '';
+    const projectLower = params?.project?.trim().toLowerCase() ?? '';
+
+    const db = await openMemoryDb();
+    try {
+      const all = await idbGetAllByOwner<ContextSnapshot>(db, STORE_CONTEXT, owner);
+      return all
+        .filter((item) => {
+          if (params?.source && item.source !== params.source) return false;
+          if (projectLower && (item.project ?? '').toLowerCase() !== projectLower) return false;
+          if (queryLower) {
+            const haystack = [item.title, item.summary, item.project ?? '', ...item.tags]
+              .join(' ')
+              .toLowerCase();
+            if (!haystack.includes(queryLower)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, params?.limit ?? 15);
+    } finally {
+      db.close();
+    }
+  }
+
+  async deleteContextSnapshot(id: string, ownerId = this.defaultOwnerId): Promise<void> {
+    const db = await openMemoryDb();
+    try {
+      const existing = await idbGet<ContextSnapshot>(db, STORE_CONTEXT, id);
+      if (!existing || existing.ownerId !== ownerId) {
+        throw new WebBridgeError('NOT_FOUND', `Context snapshot ${id} not found`);
+      }
+      await idbDelete(db, STORE_CONTEXT, id);
     } finally {
       db.close();
     }

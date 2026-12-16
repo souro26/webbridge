@@ -8,6 +8,8 @@ import {
   BrowserScreenshotInputSchema,
   BrowserTypeInputSchema,
   ClientMemoryActionSchema,
+  SaveContextSnapshotInputSchema,
+  SearchContextInputSchema,
   WebBridgeError,
   type BridgeRequestMessage,
   type BridgeResponseMessage,
@@ -1064,6 +1066,24 @@ async function handleLocalIndexedDbMemoryRequest(
       }
       case 'profile_delete':
         await extensionMemoryRepo.deleteUserProfile();
+        return { ok: true, payload: { deleted: true } };
+      case 'context_list': {
+        const parsed = SearchContextInputSchema.safeParse(payload);
+        const snapshots = await extensionMemoryRepo.searchContextSnapshots(
+          parsed.success ? parsed.data : {},
+        );
+        return { ok: true, payload: { snapshots } };
+      }
+      case 'context_save': {
+        const parsed = SaveContextSnapshotInputSchema.safeParse(payload);
+        if (!parsed.success) {
+          return { ok: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid context snapshot payload' } };
+        }
+        const snapshot = await extensionMemoryRepo.saveContextSnapshot(parsed.data);
+        return { ok: true, payload: { snapshot } };
+      }
+      case 'context_delete':
+        await extensionMemoryRepo.deleteContextSnapshot(String(payload.id ?? ''));
         return { ok: true, payload: { deleted: true } };
       default:
         return { ok: false, error: { code: 'VALIDATION_ERROR', message: `Unsupported memory action: ${action}` } };

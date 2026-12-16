@@ -48,3 +48,15 @@ export const schemaVersion = sqliteTable('schema_version', {
   version: integer('version').primaryKey(),
   appliedAt: text('applied_at').notNull(),
 });
+
+export const contextSnapshots = sqliteTable('context_snapshots', {
+  id: text('id').primaryKey(),
+  ownerId: text('owner_id').notNull().default('local-owner'),
+  source: text('source').notNull().default('manual'),
+  project: text('project'),
+  title: text('title').notNull(),
+  summary: text('summary').notNull(),
+  tagsJson: text('tags_json').notNull().default('[]'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});

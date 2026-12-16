@@ -96,6 +96,9 @@ export const ClientMemoryActionSchema = z.enum([
   'example_delete',
   'profile_upsert',
   'profile_delete',
+  'context_list',
+  'context_save',
+  'context_delete',
 ]);
 
 export const ClientRequestMessageSchema = z.object({

@@ -1,14 +1,17 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { MemoryRepository } from '@webbridge/memory-core';
 import {
+  DeleteContextSnapshotInputSchema,
   DeleteMemoryInputSchema,
   DeleteStyleExampleInputSchema,
   DeleteUserProfileInputSchema,
   GetRelevantContextInputSchema,
   GetStyleExamplesInputSchema,
   GetUserProfileInputSchema,
+  SaveContextSnapshotInputSchema,
   SavePreferenceInputSchema,
   SaveUserFeedbackInputSchema,
+  SearchContextInputSchema,
   UpdateMemoryInputSchema,
   UpsertUserProfileInputSchema,
   WebBridgeError,
@@ -185,6 +188,48 @@ export function registerMemoryTools(server: McpServer, repository: MemoryReposit
     async (args) => {
       try {
         await repository.deleteStyleExample(args.id);
+        return formatToolSuccess({ deleted: true, id: args.id });
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'save_context_snapshot',
+    'Save a compact structured summary of decisions, debugging context, or session takeaways locally for cross-tool retrieval',
+    SaveContextSnapshotInputSchema.shape,
+    async (args) => {
+      try {
+        const snapshot = await repository.saveContextSnapshot(args);
+        return formatToolSuccess({ snapshot });
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'search_context',
+    'Search locally stored compact context snapshots across coding agents, web chats, and browser sessions',
+    SearchContextInputSchema.shape,
+    async (args) => {
+      try {
+        const snapshots = await repository.searchContextSnapshots(args);
+        return formatToolSuccess({ snapshots });
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'delete_context_snapshot',
+    'Delete a locally stored context snapshot by ID',
+    DeleteContextSnapshotInputSchema.shape,
+    async (args) => {
+      try {
+        await repository.deleteContextSnapshot(args.id);
         return formatToolSuccess({ deleted: true, id: args.id });
       } catch (err) {
         return formatToolError(err);

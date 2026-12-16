@@ -29,6 +29,13 @@
       "when": 1797153964401,
       "tag": "0003_rainy_winter_soldier",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797450000000,
+      "tag": "0004_context_snapshots",
+      "breakpoints": true
     }
   ]
 }

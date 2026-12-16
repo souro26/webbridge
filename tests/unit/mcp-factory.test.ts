@@ -61,7 +61,7 @@ describe('createWebBridgeMcpServer factory', () => {
     await client.connect(clientTransport);
 
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(18);
+    expect(tools).toHaveLength(21);
 
     const tabsRes = await client.callTool({ name: 'browser_get_tabs', arguments: {} });
     expect(tabsRes.isError).toBeFalsy();

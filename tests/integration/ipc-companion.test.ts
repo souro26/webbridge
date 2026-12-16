@@ -153,8 +153,8 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
     await client2.connect(new IpcClientTransport(ipcPath));
 
     const [tools1, tools2] = await Promise.all([client1.listTools(), client2.listTools()]);
-    expect(tools1.tools).toHaveLength(18);
-    expect(tools2.tools).toHaveLength(18);
+    expect(tools1.tools).toHaveLength(21);
+    expect(tools2.tools).toHaveLength(21);
 
     // Client 1 writes and approves a memory; Client 2 reads it from the shared SQLite repo
     const saveRes = await client1.callTool({
@@ -227,8 +227,8 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
     );
 
     const [t1, t2] = await Promise.all([client1.listTools(), client2.listTools()]);
-    expect(t1.tools).toHaveLength(18);
-    expect(t2.tools).toHaveLength(18);
+    expect(t1.tools).toHaveLength(21);
+    expect(t2.tools).toHaveLength(21);
 
     // Both clients return structured TRANSPORT_DISCONNECTED for browser tools
     const b2 = await client2.callTool({ name: 'browser_get_tabs', arguments: {} });
@@ -298,8 +298,8 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
       p2.connect(new StdioClientTransport({ command: process.execPath, args: [serverEntry], env, stderr: 'pipe' })),
     ]);
 
-    expect((await p1.listTools()).tools).toHaveLength(18);
-    expect((await p2.listTools()).tools).toHaveLength(18);
+    expect((await p1.listTools()).tools).toHaveLength(21);
+    expect((await p2.listTools()).tools).toHaveLength(21);
 
     // Client 1 disconnects cleanly -> Client 2 still works
     await p1.close();
@@ -362,14 +362,14 @@ describe('Single-owner Local Companion Daemon & Local IPC', () => {
     const p3 = new Client({ name: 'proxy-3', version: '0.1.0' });
     clients.push(p3);
     await p3.connect(new IpcClientTransport(ipcPath));
-    expect((await p3.listTools()).tools).toHaveLength(18);
+    expect((await p3.listTools()).tools).toHaveLength(21);
 
     // Existing stdio proxy p2 must have stayed alive and reconnected to the restarted daemon
     let p2Reconnected = false;
     for (let i = 0; i < 30; i += 1) {
       try {
         const toolsAfterRestart = await p2.listTools();
-        if (toolsAfterRestart.tools.length === 18) {
+        if (toolsAfterRestart.tools.length === 21) {
           p2Reconnected = true;
           break;
         }

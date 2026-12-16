@@ -111,9 +111,11 @@ describe('Extension-Direct Gateway compatibility', () => {
 
     const list = await callRpc('tools/list', {}, 2);
     const tools = list.result?.tools as Array<{ name: string }>;
-    expect(tools).toHaveLength(18);
+    expect(tools).toHaveLength(21);
     expect(tools.map((t) => t.name)).toContain('browser_get_tabs');
     expect(tools.map((t) => t.name)).toContain('save_preference');
+    expect(tools.map((t) => t.name)).toContain('save_context_snapshot');
+    expect(tools.map((t) => t.name)).toContain('search_context');
 
     const tabs = await callRpc('tools/call', { name: 'browser_get_tabs', arguments: { scope: 'active' } }, 3);
     expect(tabs.result?.isError).toBeUndefined();

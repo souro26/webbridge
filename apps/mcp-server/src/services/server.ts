@@ -10,7 +10,9 @@ import {
   SqliteMemoryRepository,
 } from '@webbridge/memory-core';
 import {
+  SaveContextSnapshotInputSchema,
   SaveUserFeedbackInputSchema,
+  SearchContextInputSchema,
   UpdateMemoryInputSchema,
   UpdateStyleExampleInputSchema,
   UpsertUserProfileInputSchema,
@@ -514,6 +516,29 @@ export async function startWebBridgeServer(
       case 'profile_delete': {
         await memoryRepository.deleteUserProfile();
         return { deleted: true };
+      }
+      case 'context_list': {
+        const parsed = SearchContextInputSchema.safeParse(payload);
+        const snapshots = await memoryRepository.searchContextSnapshots(
+          parsed.success ? parsed.data : {},
+        );
+        return { snapshots };
+      }
+      case 'context_save': {
+        const parsed = SaveContextSnapshotInputSchema.safeParse(payload);
+        if (!parsed.success) {
+          throw new WebBridgeError('VALIDATION_ERROR', 'Invalid context snapshot payload');
+        }
+        const snapshot = await memoryRepository.saveContextSnapshot(parsed.data);
+        return { snapshot };
+      }
+      case 'context_delete': {
+        const id = typeof payload.id === 'string' ? payload.id : '';
+        if (!id) {
+          throw new WebBridgeError('VALIDATION_ERROR', 'Context snapshot id is required');
+        }
+        await memoryRepository.deleteContextSnapshot(id);
+        return { deleted: true, id };
       }
     }
   });

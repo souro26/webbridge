@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { and, desc, eq, inArray, like, ne } from 'drizzle-orm';
 import type {
   ApprovalStatus,
+  ContextSnapshot,
+  ContextSource,
   MemoryCategory,
   MemoryEntry,
   MemoryEvent,
@@ -22,7 +24,7 @@ import {
   WebBridgeError,
 } from '@webbridge/shared';
 import type { WebBridgeDatabase } from './db/client.js';
-import { examples, memories, memoryEvents, userProfile } from './db/schema.js';
+import { contextSnapshots, examples, memories, memoryEvents, userProfile } from './db/schema.js';
 import { DeterministicPreferenceExtractor, type PreferenceExtractor } from './extractor.js';
 
 export const DEFAULT_LOCAL_OWNER_ID = 'local-owner';
@@ -120,6 +122,22 @@ export interface MemoryRepository {
   deleteStyleExample(id: string, ownerId?: string): Promise<void>;
   listMemoryEvents(params?: { ownerId?: string; memoryId?: string; limit?: number }): Promise<MemoryEvent[]>;
   getMemoryOverview(ownerId?: string): Promise<MemoryOverview>;
+  saveContextSnapshot(params: {
+    ownerId?: string;
+    source: ContextSource;
+    project?: string;
+    title: string;
+    summary: string;
+    tags?: string[];
+  }): Promise<ContextSnapshot>;
+  searchContextSnapshots(params?: {
+    ownerId?: string;
+    query?: string;
+    project?: string;
+    source?: ContextSource;
+    limit?: number;
+  }): Promise<ContextSnapshot[]>;
+  deleteContextSnapshot(id: string, ownerId?: string): Promise<void>;
 }
 
 const CONTRADICTION_PAIRS: Array<[RegExp, RegExp]> = [
@@ -906,5 +924,135 @@ export class SqliteMemoryRepository implements MemoryRepository {
       pendingMemories,
       examples: savedExamples,
     };
+  }
+
+  async saveContextSnapshot(params: {
+    ownerId?: string;
+    source: ContextSource;
+    project?: string;
+    title: string;
+    summary: string;
+    tags?: string[];
+  }): Promise<ContextSnapshot> {
+    const owner = this.resolveOwnerId(params.ownerId);
+    const title = requireNonEmptyContent(params.title, 'Context title');
+    const summary = requireNonEmptyContent(params.summary, 'Context summary');
+    const project = params.project?.trim() || undefined;
+    const tags = Array.from(
+      new Set((params.tags ?? []).map((t) => t.trim()).filter((t) => t.length > 0)),
+    );
+    const now = new Date().toISOString();
+    const entry: ContextSnapshot = {
+      id: randomUUID(),
+      ownerId: owner,
+      source: params.source,
+      ...(project ? { project } : {}),
+      title,
+      summary,
+      tags,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    return runDb('saveContextSnapshot', () => {
+      this.db
+        .insert(contextSnapshots)
+        .values({
+          id: entry.id,
+          ownerId: owner,
+          source: entry.source,
+          project: project ?? null,
+          title: entry.title,
+          summary: entry.summary,
+          tagsJson: JSON.stringify(entry.tags),
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      return entry;
+    });
+  }
+
+  async searchContextSnapshots(params?: {
+    ownerId?: string;
+    query?: string;
+    project?: string;
+    source?: ContextSource;
+    limit?: number;
+  }): Promise<ContextSnapshot[]> {
+    const owner = this.resolveOwnerId(params?.ownerId);
+    const queryLower = params?.query?.trim().toLowerCase() ?? '';
+    const projectLower = params?.project?.trim().toLowerCase() ?? '';
+
+    return runDb('searchContextSnapshots', () => {
+      const conditions = [eq(contextSnapshots.ownerId, owner)];
+      if (params?.source) {
+        conditions.push(eq(contextSnapshots.source, params.source));
+      }
+      const rows = this.db
+        .select()
+        .from(contextSnapshots)
+        .where(and(...conditions))
+        .orderBy(desc(contextSnapshots.updatedAt))
+        .limit(100)
+        .all();
+
+      const parsed = rows.map((row): ContextSnapshot => {
+        let tags: string[] = [];
+        try {
+          const rawTags: unknown = JSON.parse(row.tagsJson || '[]');
+          if (Array.isArray(rawTags)) {
+            tags = rawTags.filter((t): t is string => typeof t === 'string');
+          }
+        } catch {
+          throw new WebBridgeError('DATABASE_ERROR', `Corrupted tagsJson in context_snapshots(${row.id})`);
+        }
+        return {
+          id: row.id,
+          ownerId: row.ownerId,
+          source: row.source as ContextSource,
+          ...(row.project ? { project: row.project } : {}),
+          title: row.title,
+          summary: row.summary,
+          tags,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+        };
+      });
+
+      return parsed
+        .filter((item) => {
+          if (projectLower && (item.project ?? '').toLowerCase() !== projectLower) {
+            return false;
+          }
+          if (queryLower) {
+            const haystack = [item.title, item.summary, item.project ?? '', ...item.tags]
+              .join(' ')
+              .toLowerCase();
+            if (!haystack.includes(queryLower)) return false;
+          }
+          return true;
+        })
+        .slice(0, params?.limit ?? 15);
+    });
+  }
+
+  async deleteContextSnapshot(id: string, ownerId?: string): Promise<void> {
+    const owner = this.resolveOwnerId(ownerId);
+    runDb('deleteContextSnapshot', () => {
+      const existing = this.db
+        .select()
+        .from(contextSnapshots)
+        .where(and(eq(contextSnapshots.id, id), eq(contextSnapshots.ownerId, owner)))
+        .limit(1)
+        .all()[0];
+      if (!existing) {
+        throw new WebBridgeError('NOT_FOUND', `Context snapshot ${id} not found`);
+      }
+      this.db
+        .delete(contextSnapshots)
+        .where(and(eq(contextSnapshots.id, id), eq(contextSnapshots.ownerId, owner)))
+        .run();
+    });
   }
 }

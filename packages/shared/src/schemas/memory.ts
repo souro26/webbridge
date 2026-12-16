@@ -154,3 +154,43 @@ export const UpdateStyleExampleInputSchema = z.object({
   id: z.string().min(1).describe('ID of the style example to update'),
   approvalStatus: ApprovalStatusSchema,
 });
+
+export const ContextSourceSchema = z.enum([
+  'claude',
+  'chatgpt',
+  'cursor',
+  'claude_code',
+  'browser',
+  'manual',
+]);
+
+export const ContextSnapshotSchema = z.object({
+  id: z.string(),
+  ownerId: z.string(),
+  source: ContextSourceSchema,
+  project: z.string().optional(),
+  title: z.string(),
+  summary: z.string(),
+  tags: z.array(z.string()),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const SaveContextSnapshotInputSchema = z.object({
+  source: ContextSourceSchema.default('manual'),
+  project: z.string().max(200).optional().describe('Optional project/repo name (e.g. webbridge, tether)'),
+  title: z.string().min(1).max(200).describe('Short title of the decision, session, or note'),
+  summary: z.string().min(1).max(8000).describe('Compact structured summary of key decisions, code context, or takeaways'),
+  tags: z.array(z.string().min(1).max(64)).max(20).optional().default([]),
+});
+
+export const SearchContextInputSchema = z.object({
+  query: z.string().max(200).optional().describe('Keyword search across title, summary, project, and tags'),
+  project: z.string().max(200).optional(),
+  source: ContextSourceSchema.optional(),
+  limit: z.number().int().positive().max(50).optional().default(15),
+});
+
+export const DeleteContextSnapshotInputSchema = z.object({
+  id: z.string().min(1).describe('ID of the context snapshot to delete'),
+});

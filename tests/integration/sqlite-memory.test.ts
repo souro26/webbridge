@@ -733,4 +733,46 @@ describe('SQLite MemoryRepository integration', () => {
       code: 'DATABASE_ERROR',
     });
   });
+
+  it('persists, searches, and deletes compact context snapshots across restarts', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webbridge-ctx-test-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'context.sqlite');
+
+    let handle = initializeDatabase(dbPath);
+    let repo = new SqliteMemoryRepository(handle.db);
+
+    const s1 = await repo.saveContextSnapshot({
+      source: 'claude',
+      project: 'tether',
+      title: 'Render deployment choice',
+      summary: 'Chose Render Free Docker tier with Extension-Direct WSS and Auth0 OIDC.',
+      tags: ['deploy', 'render', 'auth0'],
+    });
+    const s2 = await repo.saveContextSnapshot({
+      source: 'cursor',
+      project: 'other-app',
+      title: 'Postgres migration note',
+      summary: 'Use Drizzle migrations for schema changes.',
+      tags: ['db'],
+    });
+
+    handle.close();
+    handle = initializeDatabase(dbPath);
+    handles.push(handle);
+    repo = new SqliteMemoryRepository(handle.db);
+
+    const byProject = await repo.searchContextSnapshots({ project: 'tether' });
+    expect(byProject.map((s) => s.id)).toEqual([s1.id]);
+
+    const byQuery = await repo.searchContextSnapshots({ query: 'Auth0' });
+    expect(byQuery.map((s) => s.id)).toEqual([s1.id]);
+
+    const bySource = await repo.searchContextSnapshots({ source: 'cursor' });
+    expect(bySource.map((s) => s.id)).toEqual([s2.id]);
+
+    await repo.deleteContextSnapshot(s1.id);
+    expect(await repo.searchContextSnapshots({ project: 'tether' })).toEqual([]);
+    await expect(repo.deleteContextSnapshot(s1.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
 });
