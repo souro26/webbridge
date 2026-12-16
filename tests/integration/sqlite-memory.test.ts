@@ -354,4 +354,51 @@ describe('SQLite MemoryRepository integration', () => {
     expect(correctionRow?.ownerId).toBe(DEFAULT_LOCAL_OWNER_ID);
     expect(correctionRow?.provenance).toBe('inferred_from_edit');
   });
+
+  it('separates structured preference categories and scopes contextual retrieval by taskCategory', async () => {
+    const { repo } = createTempRepo();
+
+    const writingPref = await repo.savePreference({
+      category: 'writing_preference',
+      content: 'Use active voice in essays.',
+    });
+    const commPref = await repo.savePreference({
+      category: 'communication_preference',
+      content: 'Lead directly with the answer; skip greetings.',
+    });
+    const techPref = await repo.savePreference({
+      category: 'technical_preference',
+      content: 'Avoid TypeScript any; prefer strict types.',
+    });
+    const habitPref = await repo.savePreference({
+      category: 'working_habit',
+      content: 'Run build and tests before claiming completion.',
+    });
+
+    // Coding task must return technical_preference & working_habit, NEVER writing_preference or communication_preference
+    const codingContext = await repo.getRelevantContext({ taskCategory: 'coding' });
+    const codingIds = codingContext.map((m) => m.id);
+    expect(codingIds).toContain(techPref.id);
+    expect(codingIds).toContain(habitPref.id);
+    expect(codingIds).not.toContain(writingPref.id);
+    expect(codingIds).not.toContain(commPref.id);
+
+    // Writing task must return writing_preference & communication_preference, NEVER technical_preference
+    const writingContext = await repo.getRelevantContext({ taskCategory: 'writing' });
+    const writingIds = writingContext.map((m) => m.id);
+    expect(writingIds).toContain(writingPref.id);
+    expect(writingIds).toContain(commPref.id);
+    expect(writingIds).not.toContain(techPref.id);
+
+    // Feedback loop: update & delete
+    const updated = await repo.updateMemory({
+      id: techPref.id,
+      content: 'Always use strict TypeScript types; never use any.',
+    });
+    expect(updated.content).toContain('never use any');
+
+    await repo.deleteMemory(habitPref.id);
+    const afterDelete = await repo.getRelevantContext({ taskCategory: 'coding' });
+    expect(afterDelete.map((m) => m.id)).toEqual([techPref.id]);
+  });
 });

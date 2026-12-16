@@ -420,19 +420,103 @@ export class SqliteMemoryRepository implements MemoryRepository {
       conditions.push(eq(memories.approvalStatus, 'approved'));
     }
 
+const CODING_TASKS = new Set([
+  'coding',
+  'code',
+  'code_review',
+  'debugging',
+  'engineering',
+  'software',
+  'architecture',
+  'refactor',
+  'testing',
+  'typescript',
+  'javascript',
+  'python',
+]);
+
+const WRITING_TASKS = new Set([
+  'writing',
+  'cover_letter',
+  'blog',
+  'essay',
+  'article',
+  'documentation',
+  'docs',
+  'summary',
+  'copywriting',
+]);
+
+const COMMUNICATION_TASKS = new Set([
+  'communication',
+  'email',
+  'slack',
+  'message',
+  'outreach',
+  'reply',
+  'support',
+]);
+
+const HABIT_TASKS = new Set(['workflow', 'working_habit', 'planning', 'process', 'productivity']);
+
+function resolveCategoriesForTask(
+  taskCategory: string | undefined,
+  includeIdentity: boolean,
+): MemoryCategory[] {
+  const normalized = taskCategory?.trim().toLowerCase() ?? '';
+  let categories: MemoryCategory[];
+
+  if (CODING_TASKS.has(normalized)) {
+    categories = [
+      'technical_preference',
+      'technical_description',
+      'working_habit',
+      'repeated_correction',
+    ];
+  } else if (WRITING_TASKS.has(normalized)) {
+    categories = [
+      'writing_preference',
+      'tone_formatting',
+      'communication_preference',
+      'repeated_correction',
+      'approved_example',
+    ];
+  } else if (COMMUNICATION_TASKS.has(normalized)) {
+    categories = [
+      'communication_preference',
+      'tone_formatting',
+      'writing_preference',
+      'working_habit',
+      'repeated_correction',
+      'approved_example',
+    ];
+  } else if (HABIT_TASKS.has(normalized)) {
+    categories = ['working_habit', 'communication_preference', 'repeated_correction'];
+  } else {
+    categories = [
+      'writing_preference',
+      'communication_preference',
+      'technical_preference',
+      'working_habit',
+      'tone_formatting',
+      'technical_description',
+      'repeated_correction',
+      'approved_example',
+    ];
+  }
+
+  if (includeIdentity) {
+    categories.push('professional_background');
+  }
+  return categories;
+}
+
     let effectiveCategories = params.categories;
     if (!effectiveCategories || effectiveCategories.length === 0) {
-      const baseCategories: MemoryCategory[] = [
-        'writing_preference',
-        'tone_formatting',
-        'technical_description',
-        'repeated_correction',
-        'approved_example',
-      ];
-      if (params.includeIdentity) {
-        baseCategories.push('professional_background');
-      }
-      effectiveCategories = baseCategories;
+      effectiveCategories = resolveCategoriesForTask(
+        params.taskCategory,
+        Boolean(params.includeIdentity),
+      );
     } else if (!params.includeIdentity) {
       effectiveCategories = effectiveCategories.filter((c) => c !== 'professional_background');
       if (effectiveCategories.length === 0) {

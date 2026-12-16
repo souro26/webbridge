@@ -42,6 +42,28 @@ const INTENSIFIER_PATTERNS = [
   /\bbasically\b/i,
 ];
 
+const CONVERSATIONAL_FILLER_PATTERNS = [
+  /^(?:hi|hello|hey|sure|certainly|of course)[,!.\s]/i,
+  /\blet me know if you (?:have any questions|need anything else)/i,
+  /\bhappy to help\b/i,
+  /\bfeel free to reach out\b/i,
+];
+
+const CODING_TASK_CATEGORIES = new Set([
+  'coding',
+  'code',
+  'code_review',
+  'debugging',
+  'engineering',
+  'software',
+  'architecture',
+  'refactor',
+  'testing',
+  'typescript',
+  'javascript',
+  'python',
+]);
+
 function countMatches(text: string, patterns: RegExp[]): number {
   return patterns.reduce((count, pattern) => (pattern.test(text) ? count + 1 : count), 0);
 }
@@ -57,6 +79,34 @@ export class DeterministicPreferenceExtractor implements PreferenceExtractor {
 
     if (!original || !revised || original === revised) {
       return null;
+    }
+
+    const taskCat = input.taskCategory.trim().toLowerCase();
+    if (CODING_TASK_CATEGORIES.has(taskCat)) {
+      if (/\b:\s*any\b/.test(original) && !/\b:\s*any\b/.test(revised)) {
+        return {
+          category: 'technical_preference',
+          content: 'Avoid TypeScript `any`; use explicit types or `unknown` with narrowing.',
+          confidence: 0.8,
+        };
+      }
+      if (/\bconsole\.log\s*\(/.test(original) && !/\bconsole\.log\s*\(/.test(revised)) {
+        return {
+          category: 'technical_preference',
+          content: 'Remove debug console.log statements; use structured logging or clean returns.',
+          confidence: 0.76,
+        };
+      }
+    }
+
+    const originalConvFiller = countMatches(original, CONVERSATIONAL_FILLER_PATTERNS);
+    const revisedConvFiller = countMatches(revised, CONVERSATIONAL_FILLER_PATTERNS);
+    if (originalConvFiller > 0 && revisedConvFiller === 0) {
+      return {
+        category: 'communication_preference',
+        content: 'Lead directly with the answer; skip conversational greetings and sign-offs.',
+        confidence: 0.78,
+      };
     }
 
     const originalFiller = countMatches(original, GENERIC_FILLER_PATTERNS);

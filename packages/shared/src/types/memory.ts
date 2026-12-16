@@ -1,5 +1,8 @@
 export type MemoryCategory =
   | 'writing_preference'
+  | 'communication_preference'
+  | 'technical_preference'
+  | 'working_habit'
   | 'tone_formatting'
   | 'technical_description'
   | 'professional_background'

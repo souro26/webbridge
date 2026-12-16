@@ -55,4 +55,32 @@ describe('DeterministicPreferenceExtractor', () => {
       }),
     ).toBeNull();
   });
+
+  it('extracts communication_preference when conversational filler is removed', () => {
+    const result = extractor.extract({
+      taskCategory: 'communication',
+      originalContent: 'Hi there, happy to help! The build failed due to a missing env var. Let me know if you have any questions.',
+      revisedContent: 'The build failed due to a missing env var.',
+    });
+    expect(result).not.toBeNull();
+    expect(result?.category).toBe('communication_preference');
+  });
+
+  it('extracts technical_preference when TypeScript any or console.log is removed in coding tasks', () => {
+    const anyResult = extractor.extract({
+      taskCategory: 'coding',
+      originalContent: 'function parse(x: any) { return x; }',
+      revisedContent: 'function parse(x: unknown) { return String(x); }',
+    });
+    expect(anyResult).not.toBeNull();
+    expect(anyResult?.category).toBe('technical_preference');
+
+    const logResult = extractor.extract({
+      taskCategory: 'debugging',
+      originalContent: 'console.log(result); return result;',
+      revisedContent: 'return result;',
+    });
+    expect(logResult).not.toBeNull();
+    expect(logResult?.category).toBe('technical_preference');
+  });
 });
