@@ -204,30 +204,53 @@ export function App() {
   const isAnyConnected = isCloudConnected || isLocalConnected;
 
   return (
-    <main style={{ width: 350, padding: 14, fontFamily: 'system-ui, -apple-system, sans-serif', fontSize: 13, color: '#111827' }}>
-      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+    <main
+      style={{
+        width: 356,
+        padding: 16,
+        background: '#FAF6F0',
+        fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
+        fontSize: 13,
+        color: '#1B2A4A',
+      }}
+    >
+      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
         <div>
-          <h1 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>Tether</h1>
-          <div style={{ fontSize: 11, color: '#6b7280' }}>Your Browser + Local Context for any AI</div>
+          <h1 style={{ fontSize: 17, fontWeight: 700, margin: 0, color: '#1B2A4A', letterSpacing: '-0.01em' }}>
+            Tether
+          </h1>
+          <div style={{ fontSize: 11, color: '#6E5A4F', marginTop: 1 }}>
+            Your Browser + Local Context for any AI
+          </div>
         </div>
         <span
           style={{
             fontSize: 11,
             fontWeight: 600,
-            padding: '3px 8px',
+            padding: '4px 10px',
             borderRadius: 999,
-            background: isAnyConnected ? '#dcfce7' : '#fef3c7',
-            color: isAnyConnected ? '#166534' : '#92400e',
+            background: isAnyConnected ? '#E4EDE6' : '#F3E9DC',
+            color: isAnyConnected ? '#264D36' : '#7A5438',
+            border: `1px solid ${isAnyConnected ? '#C6DACB' : '#E2D0BA'}`,
           }}
         >
-          {isCloudConnected ? 'Cloud Ready' : isLocalConnected ? 'Local Ready' : 'Setup'}
+          {isAnyConnected ? 'Ready' : 'Setup'}
         </span>
       </header>
 
-      <section style={{ padding: 12, borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0', marginBottom: 10 }}>
+      <section
+        style={{
+          padding: 14,
+          borderRadius: 12,
+          background: '#FFFDF9',
+          border: '1px solid #E6DDD0',
+          boxShadow: '0 2px 8px rgba(45, 34, 24, 0.04)',
+          marginBottom: 10,
+        }}
+      >
         {!isCloudConnected ? (
           <>
-            <p style={{ margin: '0 0 8px', fontSize: 12, color: '#334155' }}>
+            <p style={{ margin: '0 0 10px', fontSize: 12, lineHeight: 1.45, color: '#5C4A3E' }}>
               Sign in once to connect Claude.ai, ChatGPT, Claude Code, or Cursor to your browser and local memory.
             </p>
             <button
@@ -236,12 +259,13 @@ export function App() {
               disabled={remoteStatus.state === 'pairing'}
               style={{
                 width: '100%',
-                padding: '8px 12px',
-                borderRadius: 6,
+                padding: '9px 12px',
+                borderRadius: 8,
                 border: 'none',
-                background: '#2563eb',
-                color: '#fff',
+                background: '#1E3A5F',
+                color: '#FAF6F0',
                 fontWeight: 600,
+                fontSize: 13,
                 cursor: 'pointer',
               }}
             >
@@ -250,16 +274,17 @@ export function App() {
           </>
         ) : (
           <div style={{ display: 'grid', gap: 8 }}>
-            <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 8 }}>
               <button
                 type="button"
                 onClick={() => void copyText(remoteMcpUrl, 'url')}
                 style={{
                   flex: 1,
-                  padding: '6px 8px',
-                  borderRadius: 6,
-                  border: '1px solid #cbd5e1',
-                  background: '#fff',
+                  padding: '7px 8px',
+                  borderRadius: 8,
+                  border: '1px solid #DDD1C2',
+                  background: '#F4EDE3',
+                  color: '#5C4738',
                   fontWeight: 600,
                   fontSize: 12,
                   cursor: 'pointer',
@@ -272,10 +297,11 @@ export function App() {
                 onClick={() => void copyText(claudeCodeCmd, 'claude')}
                 style={{
                   flex: 1,
-                  padding: '6px 8px',
-                  borderRadius: 6,
-                  border: '1px solid #cbd5e1',
-                  background: '#fff',
+                  padding: '7px 8px',
+                  borderRadius: 8,
+                  border: '1px solid #DDD1C2',
+                  background: '#F4EDE3',
+                  color: '#5C4738',
                   fontWeight: 600,
                   fontSize: 12,
                   cursor: 'pointer',
@@ -289,11 +315,11 @@ export function App() {
               onClick={() => void handleOpenSidepanel()}
               style={{
                 width: '100%',
-                padding: '7px 10px',
-                borderRadius: 6,
+                padding: '8px 10px',
+                borderRadius: 8,
                 border: 'none',
-                background: '#0f172a',
-                color: '#fff',
+                background: '#1E3A5F',
+                color: '#FAF6F0',
                 fontWeight: 600,
                 fontSize: 12,
                 cursor: 'pointer',
@@ -305,12 +331,22 @@ export function App() {
         )}
 
         {remoteStatus.lastError && (
-          <p style={{ margin: '6px 0 0', fontSize: 11, color: '#b91c1c' }} role="alert">
+          <p
+            style={{
+              margin: '8px 0 0',
+              padding: '6px 8px',
+              borderRadius: 6,
+              background: '#FDF2F0',
+              fontSize: 11,
+              color: '#9B3B3B',
+            }}
+            role="alert"
+          >
             {remoteStatus.lastError}
           </p>
         )}
         {remoteNotice && (
-          <p style={{ margin: '6px 0 0', fontSize: 11, color: '#334155' }}>{remoteNotice}</p>
+          <p style={{ margin: '8px 0 0', fontSize: 11, color: '#6E5A4F' }}>{remoteNotice}</p>
         )}
       </section>
 
@@ -320,16 +356,16 @@ export function App() {
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            padding: '8px 10px',
-            borderRadius: 8,
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
+            padding: '10px 12px',
+            borderRadius: 10,
+            background: '#FFFDF9',
+            border: '1px solid #E6DDD0',
             marginBottom: 10,
           }}
         >
           <div style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            <strong>{activeSite.hostname}</strong>
-            <div style={{ fontSize: 11, color: '#64748b' }}>
+            <strong style={{ color: '#1B2A4A' }}>{activeSite.hostname}</strong>
+            <div style={{ fontSize: 11, color: '#6E5A4F' }}>
               {activeSite.allowed ? 'AI access allowed' : 'Blocked by default'}
             </div>
           </div>
@@ -337,11 +373,11 @@ export function App() {
             type="button"
             onClick={handleToggleCurrentSite}
             style={{
-              padding: '5px 10px',
-              borderRadius: 6,
-              border: 'none',
-              background: activeSite.allowed ? '#e2e8f0' : '#16a34a',
-              color: activeSite.allowed ? '#1e293b' : '#fff',
+              padding: '6px 11px',
+              borderRadius: 8,
+              border: activeSite.allowed ? '1px solid #DDD1C2' : 'none',
+              background: activeSite.allowed ? '#F4EDE3' : '#1E3A5F',
+              color: activeSite.allowed ? '#5C4738' : '#FAF6F0',
               fontWeight: 600,
               fontSize: 11,
               cursor: 'pointer',
@@ -352,8 +388,16 @@ export function App() {
         </section>
       )}
 
-      <details style={{ marginBottom: 10 }}>
-        <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 12 }}>
+      <details
+        style={{
+          marginBottom: 10,
+          padding: '8px 10px',
+          borderRadius: 10,
+          background: '#FFFDF9',
+          border: '1px solid #E6DDD0',
+        }}
+      >
+        <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 12, color: '#1B2A4A' }}>
           Site Permissions
         </summary>
         <div style={{ marginTop: 8 }}>
@@ -361,54 +405,74 @@ export function App() {
         </div>
       </details>
 
-      <details open={!isCloudConnected}>
-        <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 12 }}>
+      <details
+        open={!isCloudConnected}
+        style={{
+          padding: '8px 10px',
+          borderRadius: 10,
+          background: '#FFFDF9',
+          border: '1px solid #E6DDD0',
+        }}
+      >
+        <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 12, color: '#1B2A4A' }}>
           Advanced &amp; Local CLI Bridge
         </summary>
         <div style={{ marginTop: 8, display: 'grid', gap: 8 }}>
-          <label style={{ display: 'grid', gap: 3, fontSize: 12 }}>
+          <label style={{ display: 'grid', gap: 3, fontSize: 12, color: '#5C4A3E' }}>
             <span>Gateway URL</span>
             <input
               type="url"
               value={gatewayUrlInput}
               onChange={(e) => setGatewayUrlInput(e.target.value)}
               placeholder={DEFAULT_PUBLIC_GATEWAY_URL}
-              style={{ padding: '4px 6px' }}
+              style={{ padding: '5px 7px', borderRadius: 6, border: '1px solid #DDD1C2', background: '#FAF6F0', color: '#1B2A4A' }}
             />
           </label>
           {remoteStatus.state !== 'unpaired' && (
-            <button type="button" onClick={handleUnpairRemoteGateway} style={{ fontSize: 11 }}>
+            <button
+              type="button"
+              onClick={handleUnpairRemoteGateway}
+              style={{
+                fontSize: 11,
+                padding: '5px 8px',
+                borderRadius: 6,
+                border: '1px solid #DDD1C2',
+                background: '#F4EDE3',
+                color: '#5C4738',
+                cursor: 'pointer',
+              }}
+            >
               Disconnect Cloud Gateway
             </button>
           )}
 
-          <div style={{ padding: 8, borderRadius: 6, background: '#f5f5f5', fontSize: 12 }}>
+          <div style={{ padding: 8, borderRadius: 8, background: '#FAF6F0', border: '1px solid #E6DDD0', fontSize: 12 }}>
             <div>
               Local Bridge:{' '}
               <strong style={{ color: CONNECTION_STATE_COLORS[status.state] }}>
                 {CONNECTION_STATE_LABELS[status.state]}
               </strong>
             </div>
-            <p style={{ margin: '4px 0 0', fontSize: 11, color: '#444' }}>
+            <p style={{ margin: '4px 0 0', fontSize: 11, color: '#6E5A4F' }}>
               {getConnectionGuidance(status)}
             </p>
             {status.lastError && status.state === 'authentication_failed' && (
-              <p style={{ margin: '4px 0 0', fontSize: 11, color: '#b91c1c' }} role="alert">
+              <p style={{ margin: '4px 0 0', fontSize: 11, color: '#9B3B3B' }} role="alert">
                 {status.lastError}
               </p>
             )}
           </div>
 
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12, color: '#5C4A3E' }}>
             <span>Bridge Port</span>
             <input
               type="number"
               value={portInput}
               onChange={(e) => setPortInput(e.target.value)}
-              style={{ padding: '4px 6px' }}
+              style={{ padding: '5px 7px', borderRadius: 6, border: '1px solid #DDD1C2', background: '#FAF6F0', color: '#1B2A4A' }}
             />
           </label>
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12, color: '#5C4A3E' }}>
             <span>
               Bridge Token ({status.serverInfo?.tokenFilePath ?? '~/.webbridge/bridge-token'})
             </span>
@@ -417,28 +481,54 @@ export function App() {
               placeholder={status.missingToken ? 'Paste token from ~/.webbridge/bridge-token' : '••••••••'}
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
-              style={{ padding: '4px 6px' }}
+              style={{ padding: '5px 7px', borderRadius: 6, border: '1px solid #DDD1C2', background: '#FAF6F0', color: '#1B2A4A' }}
             />
           </label>
 
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" onClick={handleSaveSettings}>
+            <button
+              type="button"
+              onClick={handleSaveSettings}
+              style={{
+                padding: '6px 10px',
+                borderRadius: 6,
+                border: 'none',
+                background: '#1E3A5F',
+                color: '#FAF6F0',
+                fontWeight: 600,
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
               Save &amp; Connect
             </button>
-            <button type="button" onClick={handleReconnect}>
+            <button
+              type="button"
+              onClick={handleReconnect}
+              style={{
+                padding: '6px 10px',
+                borderRadius: 6,
+                border: '1px solid #DDD1C2',
+                background: '#F4EDE3',
+                color: '#5C4738',
+                fontWeight: 600,
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
               Reconnect
             </button>
           </div>
-          {savedNotice && <p style={{ margin: 0, color: '#047857', fontSize: 12 }}>{savedNotice}</p>}
+          {savedNotice && <p style={{ margin: 0, color: '#264D36', fontSize: 12 }}>{savedNotice}</p>}
 
-          <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+          <label style={{ display: 'grid', gap: 4, fontSize: 12, color: '#5C4A3E' }}>
             <span>MCP Server Entry Path</span>
             <input
               type="text"
               aria-label="MCP Server Entry Path"
               value={serverPathInput}
               onChange={(e) => setServerPathInput(e.target.value)}
-              style={{ padding: '4px 6px', fontSize: 11 }}
+              style={{ padding: '5px 7px', borderRadius: 6, border: '1px solid #DDD1C2', background: '#FAF6F0', color: '#1B2A4A', fontSize: 11 }}
             />
           </label>
           <pre
@@ -446,16 +536,29 @@ export function App() {
             style={{
               margin: 0,
               padding: 8,
-              background: '#1e1e1e',
-              color: '#e5e5e5',
-              borderRadius: 4,
+              background: '#1B2A4A',
+              color: '#FAF6F0',
+              borderRadius: 6,
               fontSize: 11,
               overflowX: 'auto',
             }}
           >
             {mcpSnippet}
           </pre>
-          <button type="button" onClick={() => void copyText(mcpSnippet, 'snippet')}>
+          <button
+            type="button"
+            onClick={() => void copyText(mcpSnippet, 'snippet')}
+            style={{
+              padding: '6px 10px',
+              borderRadius: 6,
+              border: '1px solid #DDD1C2',
+              background: '#F4EDE3',
+              color: '#5C4738',
+              fontWeight: 600,
+              fontSize: 12,
+              cursor: 'pointer',
+            }}
+          >
             {copiedKey === 'snippet' ? 'Copied!' : 'Copy MCP Config'}
           </button>
         </div>

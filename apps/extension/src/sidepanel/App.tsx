@@ -309,39 +309,77 @@ export function App() {
   );
 
   return (
-    <main style={{ padding: 16, fontFamily: 'system-ui, sans-serif', fontSize: 13 }}>
+    <main
+      style={{
+        padding: 16,
+        background: '#FAF6F0',
+        minHeight: '100vh',
+        fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
+        fontSize: 13,
+        color: '#1B2A4A',
+      }}
+    >
       <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <h1 style={{ fontSize: 17, margin: 0 }}>WebBridge Memory</h1>
-        <button type="button" onClick={() => void loadAll()}>
+        <h1 style={{ fontSize: 17, margin: 0, color: '#1B2A4A' }}>Tether Context Vault</h1>
+        <button
+          type="button"
+          onClick={() => void loadAll()}
+          style={{
+            padding: '5px 10px',
+            borderRadius: 6,
+            border: '1px solid #DDD1C2',
+            background: '#F4EDE3',
+            color: '#5C4738',
+            fontWeight: 600,
+            fontSize: 12,
+            cursor: 'pointer',
+          }}
+        >
           Refresh
         </button>
       </header>
 
-      <section style={{ marginTop: 12, padding: 10, background: '#f6f6f6', borderRadius: 6 }}>
+      <section
+        style={{
+          marginTop: 12,
+          padding: 12,
+          background: '#FFFDF9',
+          border: '1px solid #E6DDD0',
+          borderRadius: 10,
+        }}
+      >
         <div>
           <strong>Browser Extension:</strong> Ready
         </div>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
           <div>
             <strong>MCP Bridge:</strong>{' '}
             <span style={{ color: CONNECTION_STATE_COLORS[status.state], fontWeight: 600 }}>
               {CONNECTION_STATE_LABELS[status.state]}
             </span>{' '}
-            <span style={{ fontSize: 11, color: '#666' }}>(port {status.port})</span>
+            <span style={{ fontSize: 11, color: '#6E5A4F' }}>(port {status.port})</span>
           </div>
           <button
             type="button"
             onClick={() => chrome.runtime.sendMessage({ type: 'reconnect_bridge' })}
-            style={{ fontSize: 11 }}
+            style={{
+              fontSize: 11,
+              padding: '4px 8px',
+              borderRadius: 6,
+              border: '1px solid #DDD1C2',
+              background: '#F4EDE3',
+              color: '#5C4738',
+              cursor: 'pointer',
+            }}
           >
             Reconnect
           </button>
         </div>
-        <p style={{ margin: '6px 0 0', fontSize: 12, color: '#555' }}>
+        <p style={{ margin: '6px 0 0', fontSize: 12, color: '#6E5A4F' }}>
           {getConnectionGuidance(status)}
         </p>
-        <p style={{ margin: '4px 0 0', fontSize: 11, color: '#666' }}>
-          Local-first privacy: Style Memories stay in your local SQLite database and are never stored on the Gateway.
+        <p style={{ margin: '4px 0 0', fontSize: 11, color: '#7A6355' }}>
+          Local-first privacy: Context Snapshots and Style Memories stay on your machine and are never stored on the Gateway.
         </p>
       </section>
 
@@ -367,9 +405,19 @@ export function App() {
             </div>
           </section>
 
-          <section style={{ marginTop: 14, border: '1px solid #dbeafe', background: '#f8fafc', borderRadius: 6, padding: 10 }}>
-            <h2 style={{ fontSize: 14, margin: '0 0 4px' }}>Context Vault (Cross-Tool Memory)</h2>
-            <p style={{ fontSize: 11, color: '#475569', margin: '0 0 8px' }}>
+          <section
+            style={{
+              marginTop: 14,
+              border: '1px solid #E6DDD0',
+              background: '#FFFDF9',
+              borderRadius: 10,
+              padding: 12,
+            }}
+          >
+            <h2 style={{ fontSize: 14, margin: '0 0 4px', color: '#1B2A4A' }}>
+              Context Vault (Cross-Tool Memory)
+            </h2>
+            <p style={{ fontSize: 11, color: '#6E5A4F', margin: '0 0 8px' }}>
               Compact project decisions and session takeaways shared locally across Claude, ChatGPT, Claude Code, and Cursor.
             </p>
             <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
@@ -378,9 +426,28 @@ export function App() {
                 value={contextSearch}
                 onChange={(e) => setContextSearch(e.target.value)}
                 placeholder="Search context by project or keyword..."
-                style={{ flex: 1, padding: '4px 6px' }}
+                style={{
+                  flex: 1,
+                  padding: '5px 7px',
+                  borderRadius: 6,
+                  border: '1px solid #DDD1C2',
+                  background: '#FAF6F0',
+                  color: '#1B2A4A',
+                }}
               />
-              <button type="button" onClick={() => void loadVaultData(contextSearch)}>
+              <button
+                type="button"
+                onClick={() => void loadVaultData(contextSearch)}
+                style={{
+                  padding: '5px 10px',
+                  borderRadius: 6,
+                  border: 'none',
+                  background: '#1E3A5F',
+                  color: '#FAF6F0',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
                 Search
               </button>
             </div>
