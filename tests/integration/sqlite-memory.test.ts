@@ -706,4 +706,31 @@ describe('SQLite MemoryRepository integration', () => {
     const orphanedExamples = await repoWithFailingExtractor.getStyleExamples({ includeAll: true });
     expect(orphanedExamples).toEqual([]);
   });
+
+  it('wraps closed DB errors and rejects malformed approvalStatus in getStyleExamples', async () => {
+    const { handle, repo } = createTempRepo();
+    handle.sqlite
+      .prepare(
+        `INSERT INTO examples (id, owner_id, task_category, original_content, revised_content, approval_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'bad-example-1',
+        DEFAULT_LOCAL_OWNER_ID,
+        'writing',
+        'Draft',
+        'Revised',
+        'corrupted_status',
+        new Date().toISOString(),
+      );
+
+    await expect(repo.getStyleExamples({ includeAll: true })).rejects.toMatchObject({
+      code: 'DATABASE_ERROR',
+    });
+
+    handle.close();
+    await expect(repo.getStyleExamples({ includeAll: true })).rejects.toMatchObject({
+      code: 'DATABASE_ERROR',
+    });
+  });
 });

@@ -671,23 +671,33 @@ export class SqliteMemoryRepository implements MemoryRepository {
       ? (params.limit ?? 20)
       : Math.min(params.limit ?? 3, 5);
 
-    const rows = this.db
-      .select()
-      .from(examples)
-      .where(and(...conditions))
-      .orderBy(desc(examples.createdAt))
-      .limit(effectiveLimit)
-      .all();
+    return runDb('getStyleExamples', () => {
+      const rows = this.db
+        .select()
+        .from(examples)
+        .where(and(...conditions))
+        .orderBy(desc(examples.createdAt))
+        .limit(effectiveLimit)
+        .all();
 
-    return rows.map((row) => ({
-      id: row.id,
-      ownerId: row.ownerId,
-      taskCategory: row.taskCategory,
-      originalContent: row.originalContent,
-      revisedContent: row.revisedContent,
-      approvalStatus: row.approvalStatus as ApprovalStatus,
-      createdAt: row.createdAt,
-    }));
+      return rows.map((row) => {
+        if (!VALID_APPROVAL_STATUSES.has(row.approvalStatus as ApprovalStatus)) {
+          throw new WebBridgeError(
+            'DATABASE_ERROR',
+            `Malformed style example record ${row.id}: invalid approvalStatus`,
+          );
+        }
+        return {
+          id: row.id,
+          ownerId: row.ownerId,
+          taskCategory: row.taskCategory,
+          originalContent: row.originalContent,
+          revisedContent: row.revisedContent,
+          approvalStatus: row.approvalStatus as ApprovalStatus,
+          createdAt: row.createdAt,
+        };
+      });
+    });
   }
 
   async saveUserFeedback(params: SaveUserFeedbackParams): Promise<{
