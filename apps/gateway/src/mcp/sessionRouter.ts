@@ -12,6 +12,7 @@ export interface McpSessionRouterOptions {
   maxSessionsPerDevice: number;
   maxPendingRequestsPerSession: number;
   sessionTtlMs: number;
+  idleEvictGraceMs?: number;
   requestTimeoutMs: number;
   tunnelManager: TunnelManager;
   logger: GatewayLogger;
@@ -98,13 +99,27 @@ export class McpSessionRouter {
         return;
       }
 
-      const userSessions = this.countSessionsByUser(auth.userId);
+      await this.sweepExpiredSessions();
+
+      let userSessions = this.countSessionsByUser(auth.userId);
+      if (userSessions >= this.options.maxSessionsPerUser) {
+        const evicted = await this.evictOldestIdleSession((s) => s.userId === auth.userId);
+        if (evicted) {
+          userSessions = this.countSessionsByUser(auth.userId);
+        }
+      }
       if (userSessions >= this.options.maxSessionsPerUser) {
         writeJsonError(res, 429, -32002, 'Per-user concurrent MCP session limit exceeded');
         return;
       }
 
-      const deviceSessions = this.countSessionsByDevice(auth.deviceId);
+      let deviceSessions = this.countSessionsByDevice(auth.deviceId);
+      if (deviceSessions >= this.options.maxSessionsPerDevice) {
+        const evicted = await this.evictOldestIdleSession((s) => s.deviceId === auth.deviceId);
+        if (evicted) {
+          deviceSessions = this.countSessionsByDevice(auth.deviceId);
+        }
+      }
       if (deviceSessions >= this.options.maxSessionsPerDevice) {
         writeJsonError(res, 429, -32002, 'Per-device concurrent MCP session limit exceeded');
         return;
@@ -405,6 +420,37 @@ export class McpSessionRouter {
     for (const session of expired) {
       await this.closeSession(session.sessionId, 'Session expired', true);
     }
+  }
+
+  private async evictOldestIdleSession(
+    predicate: (session: GatewayMcpSession) => boolean,
+  ): Promise<boolean> {
+    const graceMs = this.options.idleEvictGraceMs ?? 5_000;
+    const cutoff = this.now() - graceMs;
+    let candidate: GatewayMcpSession | undefined;
+    for (const session of this.sessions.values()) {
+      if (!predicate(session)) continue;
+      if (session.inFlightRequests.size > 0) continue;
+      if (session.lastActivityMs > cutoff) continue;
+      if (!candidate || session.lastActivityMs < candidate.lastActivityMs) {
+        candidate = session;
+      }
+    }
+    if (!candidate) {
+      return false;
+    }
+    this.options.logger.info('Evicting least-recently-used idle MCP session', {
+      sessionId: candidate.sessionId,
+      deviceId: candidate.deviceId,
+      userId: candidate.userId,
+      idleMs: this.now() - candidate.lastActivityMs,
+    });
+    await this.closeSession(
+      candidate.sessionId,
+      'Evicted idle MCP session to admit new client session',
+      true,
+    );
+    return true;
   }
 
   private countSessionsByUser(userId: string): number {

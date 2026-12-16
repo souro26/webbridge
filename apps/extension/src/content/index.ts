@@ -527,6 +527,141 @@ function handleContentMessage(
   return false;
 }
 
+function getEditableValue(el: Element): string {
+  if (el instanceof HTMLTextAreaElement) {
+    return el.value;
+  }
+  if (el instanceof HTMLElement && el.isContentEditable) {
+    return el.innerText || el.textContent || '';
+  }
+  return '';
+}
+
+function inferTaskCategoryFromHost(): string {
+  const host = window.location.hostname.toLowerCase();
+  if (host.includes('mail.google') || host.includes('outlook') || host.includes('slack')) {
+    return 'email';
+  }
+  if (host.includes('github') || host.includes('gitlab')) {
+    return 'coding';
+  }
+  return 'writing';
+}
+
+function showEditCaptureToast(originalContent: string, revisedContent: string): void {
+  const existing = document.getElementById('webbridge-edit-toast-host');
+  existing?.remove();
+
+  const host = document.createElement('div');
+  host.id = 'webbridge-edit-toast-host';
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const container = document.createElement('div');
+  container.style.cssText =
+    'position:fixed;bottom:16px;right:16px;z-index:2147483647;background:#111827;color:#f9fafb;' +
+    'padding:10px 14px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,0.28);' +
+    'font:13px/1.4 system-ui,-apple-system,sans-serif;display:flex;align-items:center;gap:10px;max-width:360px;';
+
+  const label = document.createElement('span');
+  label.textContent = 'WebBridge: Save this edit to Style Memory?';
+
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.textContent = 'Save';
+  saveBtn.style.cssText =
+    'background:#2563eb;color:#fff;border:none;border-radius:5px;padding:4px 10px;cursor:pointer;font-weight:600;';
+
+  const dismissBtn = document.createElement('button');
+  dismissBtn.type = 'button';
+  dismissBtn.textContent = 'Dismiss';
+  dismissBtn.style.cssText =
+    'background:transparent;color:#9ca3af;border:1px solid #374151;border-radius:5px;padding:4px 8px;cursor:pointer;';
+
+  const timer = window.setTimeout(() => host.remove(), 15_000);
+
+  dismissBtn.addEventListener('click', () => {
+    window.clearTimeout(timer);
+    host.remove();
+  });
+
+  saveBtn.addEventListener('click', () => {
+    window.clearTimeout(timer);
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving...';
+    chrome.runtime.sendMessage(
+      {
+        type: 'capture_edit_feedback',
+        taskCategory: inferTaskCategoryFromHost(),
+        originalContent,
+        revisedContent,
+      },
+      (reply?: { ok?: boolean; error?: { message?: string } }) => {
+        if (reply?.ok) {
+          label.textContent = 'Saved for review in WebBridge Memory.';
+          saveBtn.remove();
+          dismissBtn.textContent = 'Close';
+          window.setTimeout(() => host.remove(), 3_000);
+        } else {
+          label.textContent = reply?.error?.message ?? 'Could not save edit.';
+          saveBtn.remove();
+          dismissBtn.textContent = 'Close';
+        }
+      },
+    );
+  });
+
+  container.append(label, saveBtn, dismissBtn);
+  shadow.appendChild(container);
+  document.documentElement.appendChild(host);
+}
+
+function registerEditCaptureObserver(): void {
+  if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') {
+    return;
+  }
+  const initialDrafts = new WeakMap<Element, string>();
+
+  document.addEventListener(
+    'focusin',
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (!(target instanceof HTMLTextAreaElement) && !(target instanceof HTMLElement && target.isContentEditable)) {
+        return;
+      }
+      if (classifySensitiveField(target).blocked) {
+        return;
+      }
+      const value = getEditableValue(target).trim();
+      if (value.length >= 40 && !initialDrafts.has(target)) {
+        initialDrafts.set(target, value);
+      }
+    },
+    true,
+  );
+
+  document.addEventListener(
+    'focusout',
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const original = initialDrafts.get(target);
+      if (!original) return;
+      initialDrafts.delete(target);
+
+      const revised = getEditableValue(target).trim();
+      if (revised.length < 30 || revised === original) {
+        return;
+      }
+      if (Math.abs(revised.length - original.length) < 6 && revised.slice(0, 24) === original.slice(0, 24)) {
+        return;
+      }
+      showEditCaptureToast(original, revised);
+    },
+    true,
+  );
+}
+
 const globalGuard = globalThis as Record<string, unknown>;
 if (!globalGuard[LISTENER_GUARD_KEY]) {
   globalGuard[LISTENER_GUARD_KEY] = true;
@@ -537,4 +672,5 @@ if (!globalGuard[LISTENER_GUARD_KEY]) {
       sendResponse,
     ),
   );
+  registerEditCaptureObserver();
 }

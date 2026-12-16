@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { WebBridgeError } from '@webbridge/shared';
 import { loadConfig } from './config.js';
 import { createLogger } from './logger.js';
@@ -96,6 +98,58 @@ if (process.argv.includes('--setup')) {
   process.exit(0);
 }
 
+if (process.argv.includes('--doctor')) {
+  const entryPath = resolveServerEntryPath();
+  const extensionDist = path.resolve(path.dirname(entryPath), '../../extension/dist');
+  const extensionBuilt = fs.existsSync(path.join(extensionDist, 'manifest.json'));
+  const dbExists = fs.existsSync(config.dbPath);
+  const credentialStore = new DevFileDeviceCredentialStore(config.deviceCredentialPath);
+  let pairedLabel = 'No (run --pair)';
+  try {
+    const identity = await credentialStore.load();
+    if (identity) {
+      pairedLabel = `Yes (deviceId=${identity.deviceId}, userId=${identity.userId})`;
+    }
+  } catch (err) {
+    pairedLabel = `Invalid (${err instanceof Error ? err.message : String(err)})`;
+  }
+
+  const gatewayUrl = getArgValue('--gateway') ?? config.gatewayUrl ?? 'http://127.0.0.1:8787';
+  let gatewayLabel = `Unreachable (${gatewayUrl})`;
+  try {
+    const res = await fetch(`${gatewayUrl.replace(/\/$/, '')}/health`, {
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        status?: string;
+        connectedDevices?: number;
+        activeSessions?: number;
+        authAdapter?: string;
+      };
+      gatewayLabel = `OK (status=${data.status ?? 'ok'}, devices=${data.connectedDevices ?? 0}, sessions=${data.activeSessions ?? 0}, auth=${data.authAdapter ?? 'unknown'})`;
+    } else {
+      gatewayLabel = `HTTP ${res.status} (${gatewayUrl})`;
+    }
+  } catch {
+    // Keep Unreachable label.
+  }
+
+  process.stdout.write(
+    [
+      'WebBridge Diagnostics (--doctor)',
+      '================================',
+      `Node.js        : ${process.version}`,
+      `Extension Dist : ${extensionBuilt ? 'Built' : 'Missing'} (${extensionDist})`,
+      `SQLite DB      : ${dbExists ? 'Present' : 'Will initialize on start'} (${config.dbPath})`,
+      `Device Paired  : ${pairedLabel}`,
+      `Gateway Health : ${gatewayLabel}`,
+      '',
+    ].join('\n'),
+  );
+  process.exit(0);
+}
+
 const logger = createLogger('mcp-server');
 const daemonOnly = process.argv.includes('--daemon') || process.argv.includes('--companion');
 const cliGatewayUrl = getArgValue('--gateway');
@@ -118,6 +172,58 @@ try {
 const shutdown = async (signal: string) => {
   logger.info('Received shutdown signal', { signal });
   await runtime.stop();
+  process.exit(0);
+}
+
+if (process.argv.includes('--doctor')) {
+  const entryPath = resolveServerEntryPath();
+  const extensionDist = path.resolve(path.dirname(entryPath), '../../extension/dist');
+  const extensionBuilt = fs.existsSync(path.join(extensionDist, 'manifest.json'));
+  const dbExists = fs.existsSync(config.dbPath);
+  const credentialStore = new DevFileDeviceCredentialStore(config.deviceCredentialPath);
+  let pairedLabel = 'No (run --pair)';
+  try {
+    const identity = await credentialStore.load();
+    if (identity) {
+      pairedLabel = `Yes (deviceId=${identity.deviceId}, userId=${identity.userId})`;
+    }
+  } catch (err) {
+    pairedLabel = `Invalid (${err instanceof Error ? err.message : String(err)})`;
+  }
+
+  const gatewayUrl = getArgValue('--gateway') ?? config.gatewayUrl ?? 'http://127.0.0.1:8787';
+  let gatewayLabel = `Unreachable (${gatewayUrl})`;
+  try {
+    const res = await fetch(`${gatewayUrl.replace(/\/$/, '')}/health`, {
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        status?: string;
+        connectedDevices?: number;
+        activeSessions?: number;
+        authAdapter?: string;
+      };
+      gatewayLabel = `OK (status=${data.status ?? 'ok'}, devices=${data.connectedDevices ?? 0}, sessions=${data.activeSessions ?? 0}, auth=${data.authAdapter ?? 'unknown'})`;
+    } else {
+      gatewayLabel = `HTTP ${res.status} (${gatewayUrl})`;
+    }
+  } catch {
+    // Keep Unreachable label.
+  }
+
+  process.stdout.write(
+    [
+      'WebBridge Diagnostics (--doctor)',
+      '================================',
+      `Node.js        : ${process.version}`,
+      `Extension Dist : ${extensionBuilt ? 'Built' : 'Missing'} (${extensionDist})`,
+      `SQLite DB      : ${dbExists ? 'Present' : 'Will initialize on start'} (${config.dbPath})`,
+      `Device Paired  : ${pairedLabel}`,
+      `Gateway Health : ${gatewayLabel}`,
+      '',
+    ].join('\n'),
+  );
   process.exit(0);
 };
 

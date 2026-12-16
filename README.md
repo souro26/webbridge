@@ -56,7 +56,15 @@ node apps/mcp-server/dist/index.js --pair --gateway http://127.0.0.1:8787
 
 # 3. Start the Companion Daemon with the outbound WSS tunnel enabled
 WEBBRIDGE_GATEWAY_URL=http://127.0.0.1:8787 node apps/mcp-server/dist/index.js --daemon
+
+# 4. Verify local build, SQLite DB, device pairing, and Gateway health
+node apps/mcp-server/dist/index.js --doctor --gateway http://127.0.0.1:8787
 ```
+
+### Key Features
+
+- **Passive Edit-Capture (Extension):** On permitted sites, editing substantial text inside `<textarea>` or `contenteditable` fields surfaces an opt-in *"WebBridge: Save this edit to Style Memory?"* prompt. Saving records the original vs. revised text into local SQLite (`saveUserFeedback`) for review in the WebBridge sidepanel. Sensitive fields (passwords, OTPs, payment inputs) and unpermitted origins are excluded.
+- **Resilient MCP Session Lifecycle (Gateway):** `McpSessionRouter` tracks per-session activity and automatically evicts the least-recently-used idle session (past `WEBBRIDGE_GATEWAY_IDLE_EVICT_GRACE_MS`, default `5000` ms, with zero in-flight requests) when `WEBBRIDGE_GATEWAY_MAX_SESSIONS_PER_DEVICE` is reached, preventing stateless-per-turn clients from exhausting device session caps while preserving concurrent burst protection.
 
 By default in non-production environments, the Gateway listens on `http://127.0.0.1:8787` with `SqliteControlPlaneStore` (`~/.webbridge/gateway.sqlite`) and `LocalDevIdentityProvider` (`WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH=true`). In `NODE_ENV=production`, `LocalDevIdentityProvider` is disabled and `WEBBRIDGE_GATEWAY_TOKEN_SECRET` is required.
 

@@ -1035,6 +1035,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
     return true;
   }
 
+  if (message?.type === 'capture_edit_feedback') {
+    const tabUrl = sender.tab?.url;
+    void ensureSiteAccess(tabUrl).then((access) => {
+      if (!access.ok) {
+        sendReply({
+          ok: false,
+          error: { code: 'PERMISSION_DENIED', message: access.message },
+        });
+        return;
+      }
+      const originalContent =
+        typeof message.originalContent === 'string' ? message.originalContent.trim() : '';
+      const revisedContent =
+        typeof message.revisedContent === 'string' ? message.revisedContent.trim() : '';
+      const taskCategory =
+        typeof message.taskCategory === 'string' && message.taskCategory.trim()
+          ? message.taskCategory.trim()
+          : 'writing';
+      if (
+        !originalContent ||
+        !revisedContent ||
+        originalContent === revisedContent ||
+        originalContent.length > 10_000 ||
+        revisedContent.length > 10_000
+      ) {
+        sendReply({
+          ok: false,
+          error: { code: 'VALIDATION_ERROR', message: 'Invalid edit feedback payload' },
+        });
+        return;
+      }
+      void connectionManager
+        .forwardClientRequest('memory_save_feedback', {
+          taskCategory,
+          originalContent,
+          revisedContent,
+        })
+        .then((res) => sendReply(res))
+        .catch((err) =>
+          sendReply({
+            ok: false,
+            error: {
+              code: 'TRANSPORT_DISCONNECTED',
+              message: err instanceof Error ? err.message : 'Bridge disconnected',
+            },
+          }),
+        );
+    });
+    return true;
+  }
+
   if (message?.type === 'bridge_memory_request') {
     const parsedAction = ClientMemoryActionSchema.safeParse(message.action);
     if (!parsedAction.success) {

@@ -257,6 +257,7 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
     maxSessionsPerDevice: config.maxSessionsPerDevice,
     maxPendingRequestsPerSession: config.maxPendingRequestsPerSession,
     sessionTtlMs: config.sessionTtlMs,
+    idleEvictGraceMs: config.idleEvictGraceMs,
     requestTimeoutMs: config.requestTimeoutMs,
     tunnelManager,
     logger,

@@ -28,6 +28,7 @@ export interface GatewayConfig {
   maxSessionsPerDevice: number;
   maxPendingRequestsPerSession: number;
   sessionTtlMs: number;
+  idleEvictGraceMs?: number;
   requestTimeoutMs: number;
   tunnelAuthTimeoutMs: number;
   tunnelHeartbeatIntervalMs: number;
@@ -213,6 +214,7 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): Gateway
       32,
     ),
     sessionTtlMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_SESSION_TTL_MS, 30 * 60 * 1000),
+    idleEvictGraceMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_IDLE_EVICT_GRACE_MS, 5_000),
     requestTimeoutMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_REQUEST_TIMEOUT_MS, 30_000),
     tunnelAuthTimeoutMs: parsePositiveInt(env.WEBBRIDGE_GATEWAY_TUNNEL_AUTH_TIMEOUT_MS, 5_000),
     tunnelHeartbeatIntervalMs: parsePositiveInt(

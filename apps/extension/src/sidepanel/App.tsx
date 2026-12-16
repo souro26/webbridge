@@ -260,14 +260,27 @@ export function App() {
         <div>
           <strong>Browser Extension:</strong> Ready
         </div>
-        <div>
-          <strong>MCP Bridge:</strong>{' '}
-          <span style={{ color: CONNECTION_STATE_COLORS[status.state], fontWeight: 600 }}>
-            {CONNECTION_STATE_LABELS[status.state]}
-          </span>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div>
+            <strong>MCP Bridge:</strong>{' '}
+            <span style={{ color: CONNECTION_STATE_COLORS[status.state], fontWeight: 600 }}>
+              {CONNECTION_STATE_LABELS[status.state]}
+            </span>{' '}
+            <span style={{ fontSize: 11, color: '#666' }}>(port {status.port})</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => chrome.runtime.sendMessage({ type: 'reconnect_bridge' })}
+            style={{ fontSize: 11 }}
+          >
+            Reconnect
+          </button>
         </div>
         <p style={{ margin: '6px 0 0', fontSize: 12, color: '#555' }}>
           {getConnectionGuidance(status)}
+        </p>
+        <p style={{ margin: '4px 0 0', fontSize: 11, color: '#666' }}>
+          Local-first privacy: Style Memories stay in your local SQLite database and are never stored on the Gateway.
         </p>
       </section>
 

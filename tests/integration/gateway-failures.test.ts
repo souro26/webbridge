@@ -420,4 +420,105 @@ describe('Remote MCP Gateway failure and resilience tests', () => {
     expect(tools.tools.map((t) => t.name)).toContain('browser_get_page');
     await client.close();
   });
+
+  it('evicts least-recently-used idle MCP sessions when per-device limit is reached, while still blocking active bursts', async () => {
+    const store = new InMemoryControlPlaneStore();
+    const probe = createGatewayServer({
+      config: loadGatewayConfig({
+        NODE_ENV: 'test',
+        WEBBRIDGE_GATEWAY_HOST: '127.0.0.1',
+        WEBBRIDGE_GATEWAY_PORT: '0',
+        WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH: 'true',
+        WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'evict-test-secret-key-32-bytes-long!!',
+      }),
+      store,
+    });
+    const started = await probe.start();
+    const gatewayUrl = `http://127.0.0.1:${started.port}`;
+    await probe.stop();
+
+    const gateway = createGatewayServer({
+      config: loadGatewayConfig({
+        NODE_ENV: 'test',
+        WEBBRIDGE_GATEWAY_HOST: '127.0.0.1',
+        WEBBRIDGE_GATEWAY_PORT: String(started.port),
+        WEBBRIDGE_GATEWAY_PUBLIC_URL: gatewayUrl,
+        WEBBRIDGE_ALLOW_LOCAL_DEV_AUTH: 'true',
+        WEBBRIDGE_GATEWAY_TOKEN_SECRET: 'evict-test-secret-key-32-bytes-long!!',
+        WEBBRIDGE_GATEWAY_MAX_SESSIONS_PER_DEVICE: '2',
+        WEBBRIDGE_GATEWAY_IDLE_EVICT_GRACE_MS: '150',
+      }),
+      store,
+    });
+    await gateway.start();
+    cleanups.push(() => gateway.stop());
+
+    const creds = generateDeviceIdentity('user-evict', 'dev-evict');
+    const token = await setupPairedToken(gatewayUrl, 'user-evict', 'dev-evict', creds.publicKeyPem);
+
+    const db = initializeDatabase(':memory:');
+    cleanups.push(async () => db.close());
+    const repo = new SqliteMemoryRepository(db.db);
+    const tunnelUrl = gatewayUrl.replace(/^http:/, 'ws:') + '/tunnel';
+    const tunnel = new RemoteTunnelClient({
+      gatewayUrl: tunnelUrl,
+      credentials: creds,
+      clientVersion: '0.2.0',
+      createSocket: createWsTunnelSocket,
+      createSessionServer: () =>
+        createWebBridgeMcpServer({
+          browserController: createSlowClickBrowser(() => {}),
+          memoryRepository: repo,
+        }),
+      logger: createLogger({ silent: true }),
+    });
+    tunnel.start();
+    cleanups.push(() => tunnel.stop());
+    await waitFor(() => tunnel.isConnected());
+
+    const openMcp = async (name: string) => {
+      const client = new Client({ name, version: '1.0.0' });
+      const transport = new StreamableHTTPClientTransport(new URL(`${gatewayUrl}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      });
+      await client.connect(transport);
+      return { client, transport };
+    };
+
+    const s1 = await openMcp('s1');
+    const s2 = await openMcp('s2');
+    expect(gateway.sessionRouter.getActiveSessionCount()).toBe(2);
+
+    // Burst within 150ms grace period is still rejected with 429
+    const burstRes = await fetch(`${gatewayUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'burst', version: '1.0.0' },
+        },
+      }),
+    });
+    expect(burstRes.status).toBe(429);
+
+    // After 180ms (past idleEvictGraceMs), s1 is evicted to admit s3 cleanly
+    await new Promise((r) => setTimeout(r, 180));
+    const s3 = await openMcp('s3');
+    expect(gateway.sessionRouter.getActiveSessionCount()).toBe(2);
+    const tools = await s3.client.listTools();
+    expect(tools.tools.length).toBeGreaterThanOrEqual(13);
+
+    await s3.client.close();
+    await s2.client.close();
+    await s1.client.close().catch(() => {});
+  });
 });
