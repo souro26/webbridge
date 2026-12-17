@@ -70,7 +70,7 @@ export function App() {
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [syncingConnector, setSyncingConnector] = useState<'claude' | 'chatgpt' | null>(null);
   const [connectorStats, setConnectorStats] = useState<
-    Record<string, { lastSyncedAt?: string; totalSynced?: number }>
+    Record<string, { lastSyncedAt?: string; totalSynced?: number; hasMore?: boolean; nextOffset?: number }>
   >({});
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
 
@@ -279,20 +279,31 @@ export function App() {
     }
   };
 
-  const handleSyncConnector = (connectorId: 'claude' | 'chatgpt') => {
+  const handleSyncConnector = (connectorId: 'claude' | 'chatgpt', offset = 0) => {
     setSyncingConnector(connectorId);
-    setSyncNotice(`Syncing ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats locally...`);
+    setSyncNotice(
+      offset > 0
+        ? `Loading next 30 ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats...`
+        : `Syncing latest 30 ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats locally...`,
+    );
     let settled = false;
     const safetyTimer = window.setTimeout(() => {
       if (settled) return;
       settled = true;
       setSyncingConnector(null);
       setSyncNotice('Sync timed out. Make sure a signed-in tab is open and try again.');
-    }, 45_000);
+    }, 30_000);
 
     chrome.runtime.sendMessage(
-      { type: 'sync_context_connector', connectorId },
-      (reply?: { ok: boolean; total?: number; imported?: number; updated?: number; error?: string }) => {
+      { type: 'sync_context_connector', connectorId, offset },
+      (reply?: {
+        ok: boolean;
+        total?: number;
+        imported?: number;
+        updated?: number;
+        hasMore?: boolean;
+        error?: string;
+      }) => {
         if (settled) return;
         settled = true;
         window.clearTimeout(safetyTimer);
@@ -304,7 +315,9 @@ export function App() {
         }
         if (reply?.ok) {
           setSyncNotice(
-            `Synced ${reply.total ?? 0} chats (${reply.imported ?? 0} new, ${reply.updated ?? 0} updated).`,
+            `Synced ${reply.total ?? 0} chats (${reply.imported ?? 0} new, ${reply.updated ?? 0} updated).${
+              reply.hasMore ? ' Click Sync again or load older chats anytime.' : ''
+            }`,
           );
           void loadAll();
         } else {
@@ -575,6 +588,48 @@ export function App() {
                     : `Sync ChatGPT${connectorStats.chatgpt?.totalSynced ? ` (${connectorStats.chatgpt.totalSynced})` : ''}`}
                 </button>
               </div>
+              {(connectorStats.claude?.hasMore || connectorStats.chatgpt?.hasMore) && (
+                <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                  {connectorStats.claude?.hasMore && (
+                    <button
+                      type="button"
+                      disabled={syncingConnector !== null}
+                      onClick={() => handleSyncConnector('claude', connectorStats.claude?.nextOffset ?? 30)}
+                      style={{
+                        flex: 1,
+                        padding: '4px 6px',
+                        borderRadius: 6,
+                        border: '1px solid #E6DDD0',
+                        background: '#FFFDF9',
+                        color: '#6E5A4F',
+                        fontSize: 10,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Load 30 older Claude
+                    </button>
+                  )}
+                  {connectorStats.chatgpt?.hasMore && (
+                    <button
+                      type="button"
+                      disabled={syncingConnector !== null}
+                      onClick={() => handleSyncConnector('chatgpt', connectorStats.chatgpt?.nextOffset ?? 30)}
+                      style={{
+                        flex: 1,
+                        padding: '4px 6px',
+                        borderRadius: 6,
+                        border: '1px solid #E6DDD0',
+                        background: '#FFFDF9',
+                        color: '#6E5A4F',
+                        fontSize: 10,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Load 30 older ChatGPT
+                    </button>
+                  )}
+                </div>
+              )}
               <label
                 style={{
                   display: 'inline-block',

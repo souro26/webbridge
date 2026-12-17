@@ -87,6 +87,7 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
   async syncFromActiveBrowserSession(
     onProgress?: (progress: SyncProgress) => void,
     sinceIso?: string,
+    startOffset = 0,
   ): Promise<NormalizedConversationInput[]> {
     const tabs = await chrome.tabs.query({ url: this.hostPatterns });
     const targetTab = tabs.find((t) => typeof t.id === 'number');
@@ -96,12 +97,15 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
 
     onProgress?.({ connectorId: 'chatgpt', stage: 'discovering', processed: 0 });
 
-    const sinceMs = sinceIso && !Number.isNaN(Date.parse(sinceIso)) ? Date.parse(sinceIso) - 60_000 : 0;
+    const sinceMs =
+      startOffset === 0 && sinceIso && !Number.isNaN(Date.parse(sinceIso))
+        ? Date.parse(sinceIso) - 60_000
+        : 0;
 
     const execResults = await chrome.scripting.executeScript({
       target: { tabId: targetTab.id },
-      args: [sinceMs],
-      func: async (cutoffMs: number) => {
+      args: [sinceMs, startOffset],
+      func: async (cutoffMs: number, initialOffset: number) => {
         const sessionRes = await fetch('/api/auth/session', {
           credentials: 'include',
           signal: AbortSignal.timeout(8000),
@@ -116,14 +120,6 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
         }
         const headers = { Authorization: `Bearer ${token}` };
 
-        const allItems: Array<{
-          id: string;
-          title?: string;
-          create_time?: string | number | null;
-          update_time?: string | number | null;
-        }> = [];
-        let offset = 0;
-        const limit = 50;
         const toMs = (v: string | number | null | undefined): number => {
           if (typeof v === 'number' && Number.isFinite(v)) return v * 1000;
           if (typeof v === 'string') {
@@ -133,36 +129,29 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
           return 0;
         };
 
-        while (offset < 500) {
-          const listRes = await fetch(
-            `/backend-api/conversations?offset=${offset}&limit=${limit}&order=updated`,
-            { headers, credentials: 'include', signal: AbortSignal.timeout(8000) },
-          );
-          if (!listRes.ok) break;
-          const listJson = (await listRes.json()) as {
-            items?: Array<{ id: string; title?: string; create_time?: string | number | null; update_time?: string | number | null }>;
-          };
-          const batch = listJson.items ?? [];
-          if (batch.length === 0) break;
-          for (const item of batch) {
-            const updatedMs = toMs(item.update_time ?? item.create_time);
-            if (cutoffMs > 0 && updatedMs > 0 && updatedMs < cutoffMs) {
-              offset = 500;
-              break;
-            }
-            allItems.push(item);
-          }
-          offset += batch.length;
-          if (batch.length < limit) break;
+        // Load only 1 page of 30 conversations per click so sync finishes in ~1-2s
+        const listRes = await fetch(
+          `/backend-api/conversations?offset=${initialOffset}&limit=30&order=updated`,
+          { headers, credentials: 'include', signal: AbortSignal.timeout(8000) },
+        );
+        if (!listRes.ok) {
+          throw new Error(`Failed to list ChatGPT conversations (HTTP ${listRes.status})`);
         }
+        const listJson = (await listRes.json()) as {
+          items?: Array<{ id: string; title?: string; create_time?: string | number | null; update_time?: string | number | null }>;
+        };
+        const batch = listJson.items ?? [];
+        const targets = cutoffMs > 0
+          ? batch.filter((item) => {
+              const updatedMs = toMs(item.update_time ?? item.create_time);
+              return updatedMs === 0 || updatedMs >= cutoffMs;
+            })
+          : batch;
 
-        // Fetch full message details in parallel batches (cap at 40 most recent for fast sync)
-        const detailTargets = allItems.slice(0, 40);
-        const remainder = allItems.slice(40);
         const detailed: Array<Record<string, unknown>> = [];
         const batchSize = 6;
-        for (let i = 0; i < detailTargets.length; i += batchSize) {
-          const chunk = detailTargets.slice(i, i + batchSize);
+        for (let i = 0; i < targets.length; i += batchSize) {
+          const chunk = targets.slice(i, i + batchSize);
           const settled = await Promise.all(
             chunk.map(async (item) => {
               try {
@@ -182,9 +171,6 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
             }),
           );
           detailed.push(...settled);
-        }
-        for (const item of remainder) {
-          detailed.push(item as Record<string, unknown>);
         }
         return detailed;
       },

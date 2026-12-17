@@ -1002,31 +1002,41 @@ async function isAutoSyncEnabled(): Promise<boolean> {
   return stored.autoSyncEnabled !== false;
 }
 
-async function runConnectorSync(connectorId: ContextConnectorId): Promise<{
+async function runConnectorSync(
+  connectorId: ContextConnectorId,
+  offset = 0,
+): Promise<{
   total: number;
   imported: number;
   updated: number;
+  hasMore: boolean;
+  nextOffset: number;
   status: Record<string, unknown>;
 }> {
   const storedBefore = await chrome.storage.local.get(['connectorSyncStatus']);
-  const prevBefore = (storedBefore.connectorSyncStatus as Record<string, { lastSyncedAt?: string; totalSynced?: number }>) ?? {};
-  const sinceIso = prevBefore[connectorId]?.lastSyncedAt;
+  const prevBefore = (storedBefore.connectorSyncStatus as Record<string, { lastSyncedAt?: string; totalSynced?: number; nextOffset?: number }>) ?? {};
+  const sinceIso = offset === 0 ? prevBefore[connectorId]?.lastSyncedAt : undefined;
   const adapter = getConnectorAdapter(connectorId);
-  const items = await adapter.syncFromActiveBrowserSession(undefined, sinceIso);
+  const items = await adapter.syncFromActiveBrowserSession(undefined, sinceIso, offset);
   const counts = connectionManager.getStatus().authenticated
     ? ((await connectionManager.forwardClientRequest('context_import', { items }))
         .payload as { imported: number; updated: number })
     : await extensionMemoryRepo.importContextSnapshots(items);
   const stored = await chrome.storage.local.get(['connectorSyncStatus']);
-  const prev = (stored.connectorSyncStatus as Record<string, { totalSynced?: number }>) ?? {};
+  const prev = (stored.connectorSyncStatus as Record<string, { totalSynced?: number; nextOffset?: number }>) ?? {};
   const prevTotal = prev[connectorId]?.totalSynced ?? 0;
+  const prevNextOffset = prev[connectorId]?.nextOffset ?? 0;
+  const hasMore = items.length >= 30;
+  const nextOffset = offset > 0 ? offset + items.length : Math.max(prevNextOffset, items.length);
   const nextStatus = {
     ...prev,
     [connectorId]: {
       lastSyncedAt: new Date().toISOString(),
-      totalSynced: sinceIso ? prevTotal + (counts?.imported ?? 0) : items.length,
+      totalSynced: sinceIso || offset > 0 ? prevTotal + (counts?.imported ?? 0) : items.length,
       imported: counts?.imported ?? items.length,
       updated: counts?.updated ?? 0,
+      hasMore,
+      nextOffset,
     },
   };
   await chrome.storage.local.set({ connectorSyncStatus: nextStatus });
@@ -1034,6 +1044,8 @@ async function runConnectorSync(connectorId: ContextConnectorId): Promise<{
     total: items.length,
     imported: counts?.imported ?? items.length,
     updated: counts?.updated ?? 0,
+    hasMore,
+    nextOffset,
     status: nextStatus,
   };
 }
@@ -1382,7 +1394,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
       sendReply({ ok: false, error: 'Unsupported connector ID' });
       return true;
     }
-    void runConnectorSync(connectorId)
+    const offset = typeof message.offset === 'number' && message.offset >= 0 ? message.offset : 0;
+    void runConnectorSync(connectorId, offset)
       .then((res) => {
         sendReply({ ok: true, connectorId, ...res });
       })

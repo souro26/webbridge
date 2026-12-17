@@ -28,6 +28,7 @@ export interface ContextConnectorAdapter {
   syncFromActiveBrowserSession(
     onProgress?: (progress: SyncProgress) => void,
     sinceIso?: string,
+    offset?: number,
   ): Promise<NormalizedConversationInput[]>;
   parseExportJson(rawJson: unknown): NormalizedConversationInput[];
 }

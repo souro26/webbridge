@@ -84,6 +84,7 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
   async syncFromActiveBrowserSession(
     onProgress?: (progress: SyncProgress) => void,
     sinceIso?: string,
+    startOffset = 0,
   ): Promise<NormalizedConversationInput[]> {
     const tabs = await chrome.tabs.query({ url: this.hostPatterns });
     const targetTab = tabs.find((t) => typeof t.id === 'number');
@@ -93,12 +94,15 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
 
     onProgress?.({ connectorId: 'claude', stage: 'discovering', processed: 0 });
 
-    const sinceMs = sinceIso && !Number.isNaN(Date.parse(sinceIso)) ? Date.parse(sinceIso) - 60_000 : 0;
+    const sinceMs =
+      startOffset === 0 && sinceIso && !Number.isNaN(Date.parse(sinceIso))
+        ? Date.parse(sinceIso) - 60_000
+        : 0;
 
     const execResults = await chrome.scripting.executeScript({
       target: { tabId: targetTab.id },
-      args: [sinceMs],
-      func: async (cutoffMs: number) => {
+      args: [sinceMs, startOffset],
+      func: async (cutoffMs: number, initialOffset: number) => {
         const orgsRes = await fetch('/api/organizations', {
           credentials: 'include',
           signal: AbortSignal.timeout(8000),
@@ -132,15 +136,14 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
           return bm - am;
         });
 
-        const changed = cutoffMs > 0
-          ? sorted.filter((item) => {
+        const paged = sorted.slice(initialOffset, initialOffset + 30);
+        const detailTargets = cutoffMs > 0
+          ? paged.filter((item) => {
               const m = Date.parse(item.updated_at ?? item.created_at ?? '');
               return Number.isNaN(m) || m >= cutoffMs;
             })
-          : sorted;
+          : paged;
 
-        const detailTargets = changed.slice(0, 40);
-        const remainder = changed.slice(40);
         const detailed: Array<Record<string, unknown>> = [];
         const batchSize = 6;
         for (let i = 0; i < detailTargets.length; i += batchSize) {
@@ -162,9 +165,6 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
             }),
           );
           detailed.push(...settled);
-        }
-        for (const item of remainder) {
-          detailed.push(item as Record<string, unknown>);
         }
         return detailed;
       },
