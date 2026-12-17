@@ -23,6 +23,11 @@ import {
   type BridgeSettings,
   type SocketLike,
 } from './connectionManager';
+import {
+  autoParseConversationExport,
+  getConnectorAdapter,
+} from './connectors/registry';
+import type { ContextConnectorId } from './connectors/types';
 import { IndexedDbMemoryRepository } from './indexedDbMemory';
 import { ExtensionMcpDispatcher } from './mcpDispatcher';
 import { ExtensionRemoteGatewayClient } from './remoteGatewayClient';
@@ -1082,6 +1087,15 @@ async function handleLocalIndexedDbMemoryRequest(
         const snapshot = await extensionMemoryRepo.saveContextSnapshot(parsed.data);
         return { ok: true, payload: { snapshot } };
       }
+      case 'context_import': {
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        const valid = items
+          .map((raw) => SaveContextSnapshotInputSchema.safeParse(raw))
+          .filter((r): r is { success: true; data: ReturnType<typeof SaveContextSnapshotInputSchema.parse> } => r.success)
+          .map((r) => r.data);
+        const result = await extensionMemoryRepo.importContextSnapshots(valid);
+        return { ok: true, payload: result };
+      }
       case 'context_delete':
         await extensionMemoryRepo.deleteContextSnapshot(String(payload.id ?? ''));
         return { ok: true, payload: { deleted: true } };
@@ -1266,6 +1280,89 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
 
   if (message?.type === 'remote_gateway_reconnect') {
     void remoteGatewayClient.connect().then(() => sendReply({ ok: true }));
+    return true;
+  }
+
+  if (message?.type === 'get_connector_sync_status') {
+    void chrome.storage.local.get(['connectorSyncStatus']).then((stored) => {
+      sendReply({ ok: true, status: stored.connectorSyncStatus ?? {} });
+    });
+    return true;
+  }
+
+  if (message?.type === 'sync_context_connector') {
+    const connectorId = message.connectorId === 'claude' || message.connectorId === 'chatgpt'
+      ? (message.connectorId as ContextConnectorId)
+      : null;
+    if (!connectorId) {
+      sendReply({ ok: false, error: 'Unsupported connector ID' });
+      return true;
+    }
+    const adapter = getConnectorAdapter(connectorId);
+    void adapter
+      .syncFromActiveBrowserSession()
+      .then(async (items) => {
+        const counts = connectionManager.getStatus().authenticated
+          ? ((await connectionManager.forwardClientRequest('context_import', { items }))
+              .payload as { imported: number; updated: number })
+          : await extensionMemoryRepo.importContextSnapshots(items);
+        const stored = await chrome.storage.local.get(['connectorSyncStatus']);
+        const prev = (stored.connectorSyncStatus as Record<string, unknown>) ?? {};
+        const nextStatus = {
+          ...prev,
+          [connectorId]: {
+            lastSyncedAt: new Date().toISOString(),
+            totalSynced: items.length,
+            imported: counts?.imported ?? items.length,
+            updated: counts?.updated ?? 0,
+          },
+        };
+        await chrome.storage.local.set({ connectorSyncStatus: nextStatus });
+        sendReply({ ok: true, connectorId, total: items.length, ...counts, status: nextStatus });
+      })
+      .catch((err) => {
+        sendReply({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to sync connector',
+        });
+      });
+    return true;
+  }
+
+  if (message?.type === 'import_context_export') {
+    const rawText = typeof message.rawText === 'string' ? message.rawText : '';
+    void (async () => {
+      try {
+        const parsedJson: unknown = JSON.parse(rawText);
+        const { source, items } = autoParseConversationExport(parsedJson);
+        if (items.length === 0) {
+          sendReply({ ok: false, error: 'No ChatGPT or Claude conversations found in JSON file.' });
+          return;
+        }
+        const counts = connectionManager.getStatus().authenticated
+          ? ((await connectionManager.forwardClientRequest('context_import', { items }))
+              .payload as { imported: number; updated: number })
+          : await extensionMemoryRepo.importContextSnapshots(items);
+        const stored = await chrome.storage.local.get(['connectorSyncStatus']);
+        const prev = (stored.connectorSyncStatus as Record<string, unknown>) ?? {};
+        const nextStatus = {
+          ...prev,
+          [source]: {
+            lastSyncedAt: new Date().toISOString(),
+            totalSynced: items.length,
+            imported: counts?.imported ?? items.length,
+            updated: counts?.updated ?? 0,
+          },
+        };
+        await chrome.storage.local.set({ connectorSyncStatus: nextStatus });
+        sendReply({ ok: true, source, total: items.length, ...counts, status: nextStatus });
+      } catch (err) {
+        sendReply({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Invalid JSON export file',
+        });
+      }
+    })();
     return true;
   }
 

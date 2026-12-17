@@ -775,4 +775,53 @@ describe('SQLite MemoryRepository integration', () => {
     expect(await repo.searchContextSnapshots({ project: 'tether' })).toEqual([]);
     await expect(repo.deleteContextSnapshot(s1.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
+
+  it('deduplicates imported chats by externalId and filters by occurredAt date range', async () => {
+    const { repo } = createTempRepo();
+
+    const firstPass = await repo.importContextSnapshots([
+      {
+        source: 'claude',
+        externalId: 'chat-june',
+        title: 'June Architecture Chat',
+        summary: 'Goal: Design local-first memory.',
+        occurredAt: '2026-06-10T12:00:00.000Z',
+        messageCount: 8,
+      },
+      {
+        source: 'chatgpt',
+        externalId: 'chat-dec',
+        title: 'December Launch Chat',
+        summary: 'Goal: Deploy to Render.',
+        occurredAt: '2026-12-10T12:00:00.000Z',
+        messageCount: 12,
+      },
+    ]);
+    expect(firstPass).toEqual({ imported: 2, updated: 0 });
+
+    // Re-importing same externalIds updates in place without creating duplicates
+    const secondPass = await repo.importContextSnapshots([
+      {
+        source: 'claude',
+        externalId: 'chat-june',
+        title: 'June Architecture Chat (Updated)',
+        summary: 'Goal: Design local-first memory with SQLite.',
+        occurredAt: '2026-06-10T12:00:00.000Z',
+        messageCount: 10,
+      },
+    ]);
+    expect(secondPass).toEqual({ imported: 0, updated: 1 });
+
+    const all = await repo.searchContextSnapshots({});
+    expect(all).toHaveLength(2);
+
+    // Query specifically for 6-month-old June chat by date range
+    const juneOnly = await repo.searchContextSnapshots({
+      after: '2026-06-01T00:00:00.000Z',
+      before: '2026-07-01T00:00:00.000Z',
+    });
+    expect(juneOnly).toHaveLength(1);
+    expect(juneOnly[0]?.title).toBe('June Architecture Chat (Updated)');
+    expect(juneOnly[0]?.messageCount).toBe(10);
+  });
 });

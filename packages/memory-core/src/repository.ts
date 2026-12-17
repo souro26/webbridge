@@ -125,16 +125,36 @@ export interface MemoryRepository {
   saveContextSnapshot(params: {
     ownerId?: string;
     source: ContextSource;
+    externalId?: string;
+    url?: string;
     project?: string;
     title: string;
     summary: string;
     tags?: string[];
+    messageCount?: number;
+    occurredAt?: string;
   }): Promise<ContextSnapshot>;
+  importContextSnapshots(
+    items: Array<{
+      source: ContextSource;
+      externalId?: string;
+      url?: string;
+      project?: string;
+      title: string;
+      summary: string;
+      tags?: string[];
+      messageCount?: number;
+      occurredAt?: string;
+    }>,
+    ownerId?: string,
+  ): Promise<{ imported: number; updated: number }>;
   searchContextSnapshots(params?: {
     ownerId?: string;
     query?: string;
     project?: string;
     source?: ContextSource;
+    after?: string;
+    before?: string;
     limit?: number;
   }): Promise<ContextSnapshot[]>;
   deleteContextSnapshot(id: string, ownerId?: string): Promise<void>;
@@ -929,48 +949,161 @@ export class SqliteMemoryRepository implements MemoryRepository {
   async saveContextSnapshot(params: {
     ownerId?: string;
     source: ContextSource;
+    externalId?: string;
+    url?: string;
     project?: string;
     title: string;
     summary: string;
     tags?: string[];
+    messageCount?: number;
+    occurredAt?: string;
   }): Promise<ContextSnapshot> {
     const owner = this.resolveOwnerId(params.ownerId);
     const title = requireNonEmptyContent(params.title, 'Context title');
     const summary = requireNonEmptyContent(params.summary, 'Context summary');
+    const externalId = params.externalId?.trim() || undefined;
+    const url = params.url?.trim() || undefined;
     const project = params.project?.trim() || undefined;
     const tags = Array.from(
       new Set((params.tags ?? []).map((t) => t.trim()).filter((t) => t.length > 0)),
     );
     const now = new Date().toISOString();
-    const entry: ContextSnapshot = {
-      id: randomUUID(),
-      ownerId: owner,
-      source: params.source,
-      ...(project ? { project } : {}),
-      title,
-      summary,
-      tags,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const occurredAt = params.occurredAt?.trim() || now;
 
-    return runDb('saveContextSnapshot', () => {
-      this.db
-        .insert(contextSnapshots)
-        .values({
-          id: entry.id,
+    return runDb('saveContextSnapshot', () =>
+      this.db.transaction((tx) => {
+        if (externalId) {
+          const existing = tx
+            .select()
+            .from(contextSnapshots)
+            .where(
+              and(
+                eq(contextSnapshots.ownerId, owner),
+                eq(contextSnapshots.source, params.source),
+                eq(contextSnapshots.externalId, externalId),
+              ),
+            )
+            .limit(1)
+            .all()[0];
+
+          if (existing) {
+            const updated: ContextSnapshot = {
+              id: existing.id,
+              ownerId: owner,
+              source: params.source,
+              externalId,
+              ...(url ? { url } : existing.url ? { url: existing.url } : {}),
+              ...(project ? { project } : existing.project ? { project: existing.project } : {}),
+              title,
+              summary,
+              tags,
+              ...(params.messageCount !== undefined
+                ? { messageCount: params.messageCount }
+                : existing.messageCount !== null
+                  ? { messageCount: existing.messageCount }
+                  : {}),
+              occurredAt,
+              createdAt: existing.createdAt,
+              updatedAt: now,
+            };
+            tx.update(contextSnapshots)
+              .set({
+                url: updated.url ?? null,
+                project: updated.project ?? null,
+                title: updated.title,
+                summary: updated.summary,
+                tagsJson: JSON.stringify(updated.tags),
+                messageCount: updated.messageCount ?? null,
+                occurredAt: updated.occurredAt,
+                updatedAt: now,
+              })
+              .where(and(eq(contextSnapshots.id, existing.id), eq(contextSnapshots.ownerId, owner)))
+              .run();
+            return updated;
+          }
+        }
+
+        const entry: ContextSnapshot = {
+          id: randomUUID(),
           ownerId: owner,
-          source: entry.source,
-          project: project ?? null,
-          title: entry.title,
-          summary: entry.summary,
-          tagsJson: JSON.stringify(entry.tags),
+          source: params.source,
+          ...(externalId ? { externalId } : {}),
+          ...(url ? { url } : {}),
+          ...(project ? { project } : {}),
+          title,
+          summary,
+          tags,
+          ...(params.messageCount !== undefined ? { messageCount: params.messageCount } : {}),
+          occurredAt,
           createdAt: now,
           updatedAt: now,
-        })
-        .run();
-      return entry;
-    });
+        };
+
+        tx.insert(contextSnapshots)
+          .values({
+            id: entry.id,
+            ownerId: owner,
+            source: entry.source,
+            externalId: externalId ?? null,
+            url: url ?? null,
+            project: project ?? null,
+            title: entry.title,
+            summary: entry.summary,
+            tagsJson: JSON.stringify(entry.tags),
+            messageCount: params.messageCount ?? null,
+            occurredAt,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .run();
+        return entry;
+      }),
+    );
+  }
+
+  async importContextSnapshots(
+    items: Array<{
+      source: ContextSource;
+      externalId?: string;
+      url?: string;
+      project?: string;
+      title: string;
+      summary: string;
+      tags?: string[];
+      messageCount?: number;
+      occurredAt?: string;
+    }>,
+    ownerId?: string,
+  ): Promise<{ imported: number; updated: number }> {
+    const owner = this.resolveOwnerId(ownerId);
+    let imported = 0;
+    let updated = 0;
+    for (const item of items) {
+      const extId = item.externalId?.trim();
+      const existing = extId
+        ? runDb('importContextSnapshots', () =>
+            this.db
+              .select({ id: contextSnapshots.id })
+              .from(contextSnapshots)
+              .where(
+                and(
+                  eq(contextSnapshots.ownerId, owner),
+                  eq(contextSnapshots.source, item.source),
+                  eq(contextSnapshots.externalId, extId),
+                ),
+              )
+              .limit(1)
+              .all()[0],
+          )
+        : undefined;
+      await this.saveContextSnapshot({ ...item, ownerId: owner });
+      if (existing) {
+        updated += 1;
+      } else {
+        imported += 1;
+      }
+    }
+    return { imported, updated };
   }
 
   async searchContextSnapshots(params?: {
@@ -978,11 +1111,15 @@ export class SqliteMemoryRepository implements MemoryRepository {
     query?: string;
     project?: string;
     source?: ContextSource;
+    after?: string;
+    before?: string;
     limit?: number;
   }): Promise<ContextSnapshot[]> {
     const owner = this.resolveOwnerId(params?.ownerId);
     const queryLower = params?.query?.trim().toLowerCase() ?? '';
     const projectLower = params?.project?.trim().toLowerCase() ?? '';
+    const afterMs = params?.after ? Date.parse(params.after) : Number.NaN;
+    const beforeMs = params?.before ? Date.parse(params.before) : Number.NaN;
 
     return runDb('searchContextSnapshots', () => {
       const conditions = [eq(contextSnapshots.ownerId, owner)];
@@ -993,8 +1130,8 @@ export class SqliteMemoryRepository implements MemoryRepository {
         .select()
         .from(contextSnapshots)
         .where(and(...conditions))
-        .orderBy(desc(contextSnapshots.updatedAt))
-        .limit(100)
+        .orderBy(desc(contextSnapshots.occurredAt), desc(contextSnapshots.updatedAt))
+        .limit(500)
         .all();
 
       const parsed = rows.map((row): ContextSnapshot => {
@@ -1011,10 +1148,16 @@ export class SqliteMemoryRepository implements MemoryRepository {
           id: row.id,
           ownerId: row.ownerId,
           source: row.source as ContextSource,
+          ...(row.externalId ? { externalId: row.externalId } : {}),
+          ...(row.url ? { url: row.url } : {}),
           ...(row.project ? { project: row.project } : {}),
           title: row.title,
           summary: row.summary,
           tags,
+          ...(row.messageCount !== null && row.messageCount !== undefined
+            ? { messageCount: row.messageCount }
+            : {}),
+          occurredAt: row.occurredAt || row.createdAt,
           createdAt: row.createdAt,
           updatedAt: row.updatedAt,
         };
@@ -1023,6 +1166,13 @@ export class SqliteMemoryRepository implements MemoryRepository {
       return parsed
         .filter((item) => {
           if (projectLower && (item.project ?? '').toLowerCase() !== projectLower) {
+            return false;
+          }
+          const occurredMs = Date.parse(item.occurredAt);
+          if (!Number.isNaN(afterMs) && !Number.isNaN(occurredMs) && occurredMs < afterMs) {
+            return false;
+          }
+          if (!Number.isNaN(beforeMs) && !Number.isNaN(occurredMs) && occurredMs > beforeMs) {
             return false;
           }
           if (queryLower) {

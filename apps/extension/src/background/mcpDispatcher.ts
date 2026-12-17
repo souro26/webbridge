@@ -284,13 +284,15 @@ const TOOL_SPECS: McpToolSpec[] = [
   },
   {
     name: 'search_context',
-    description: 'Search locally stored compact context snapshots across coding agents, web chats, and browser sessions.',
+    description: 'Search locally stored compact context snapshots across coding agents, web chats, and browser sessions by keyword, project, source, or date range.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string' },
         project: { type: 'string' },
         source: { type: 'string', enum: ['claude', 'chatgpt', 'cursor', 'claude_code', 'browser', 'manual'] },
+        after: { type: 'string', description: 'ISO date/timestamp lower bound (e.g. 2026-06-01)' },
+        before: { type: 'string', description: 'ISO date/timestamp upper bound (e.g. 2026-12-31)' },
         limit: { type: 'integer', minimum: 1, maximum: 50, default: 15 },
       },
     },

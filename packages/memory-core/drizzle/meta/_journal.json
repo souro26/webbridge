@@ -36,6 +36,13 @@
       "when": 1797450000000,
       "tag": "0004_context_snapshots",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797500000000,
+      "tag": "0005_context_snapshot_metadata",
+      "breakpoints": true
     }
   ]
 }

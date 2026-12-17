@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "WebBridge",
-  "version": "0.1.0",
+  "name": "Tether",
+  "version": "0.2.0",
   "description": "Local-first browser automation bridge and personal context manager for MCP-compatible AI clients.",
   "permissions": [
     "tabs",
@@ -20,7 +20,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "WebBridge"
+    "default_title": "Tether"
   },
   "side_panel": {
     "default_path": "sidepanel.html"

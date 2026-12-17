@@ -61,27 +61,49 @@ export function App() {
 
   const [snapshots, setSnapshots] = useState<ContextSnapshot[]>([]);
   const [contextSearch, setContextSearch] = useState('');
+  const [contextSourceFilter, setContextSourceFilter] = useState<string>('all');
+  const [contextAfterDate, setContextAfterDate] = useState('');
   const [ctxProject, setCtxProject] = useState('');
   const [ctxTitle, setCtxTitle] = useState('');
   const [ctxSummary, setCtxSummary] = useState('');
   const [ctxSource, setCtxSource] = useState<ContextSource>('manual');
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [syncingConnector, setSyncingConnector] = useState<'claude' | 'chatgpt' | null>(null);
+  const [connectorStats, setConnectorStats] = useState<
+    Record<string, { lastSyncedAt?: string; totalSynced?: number }>
+  >({});
 
-  const loadVaultData = useCallback(async (searchQuery = contextSearch) => {
-    const [data, ctxRes] = await Promise.all([
-      sendMemoryRequest<MemoryOverview>('memory_overview'),
-      sendMemoryRequest<{ snapshots: ContextSnapshot[] }>('context_list', {
-        ...(searchQuery.trim() ? { query: searchQuery.trim() } : {}),
-      }).catch(() => ({ snapshots: [] })),
-    ]);
-    setOverview(data);
-    setSnapshots(ctxRes.snapshots ?? []);
-    setDisplayNameInput(data.profile?.displayName ?? '');
-    setBackgroundInput(data.profile?.professionalBackground ?? '');
-    setWritingStyleInput(data.profile?.writingStyle ?? '');
-    setToneInput(data.profile?.tone ?? '');
-    setFormattingInput(data.profile?.formattingPreferences ?? '');
-    setError(null);
-  }, [contextSearch]);
+  const loadVaultData = useCallback(
+    async (
+      searchQuery = contextSearch,
+      sourceFilter = contextSourceFilter,
+      afterDate = contextAfterDate,
+    ) => {
+      const [data, ctxRes] = await Promise.all([
+        sendMemoryRequest<MemoryOverview>('memory_overview'),
+        sendMemoryRequest<{ snapshots: ContextSnapshot[] }>('context_list', {
+          ...(searchQuery.trim() ? { query: searchQuery.trim() } : {}),
+          ...(sourceFilter !== 'all' ? { source: sourceFilter } : {}),
+          ...(afterDate ? { after: afterDate } : {}),
+        }).catch(() => ({ snapshots: [] })),
+      ]);
+      setOverview(data);
+      setSnapshots(ctxRes.snapshots ?? []);
+      setDisplayNameInput(data.profile?.displayName ?? '');
+      setBackgroundInput(data.profile?.professionalBackground ?? '');
+      setWritingStyleInput(data.profile?.writingStyle ?? '');
+      setToneInput(data.profile?.tone ?? '');
+      setFormattingInput(data.profile?.formattingPreferences ?? '');
+      setError(null);
+      chrome.runtime.sendMessage(
+        { type: 'get_connector_sync_status' },
+        (reply?: { ok: boolean; status?: Record<string, { lastSyncedAt?: string; totalSynced?: number }> }) => {
+          if (reply?.ok && reply.status) setConnectorStats(reply.status);
+        },
+      );
+    },
+    [contextSearch, contextSourceFilter, contextAfterDate],
+  );
 
   const loadAll = useCallback(async () => {
     chrome.runtime.sendMessage({ type: 'get_bridge_status' }, async (reply?: BridgeStatus) => {
@@ -248,6 +270,48 @@ export function App() {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete context snapshot');
+    }
+  };
+
+  const handleSyncConnector = (connectorId: 'claude' | 'chatgpt') => {
+    setSyncingConnector(connectorId);
+    setSyncNotice(`Syncing ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats locally...`);
+    chrome.runtime.sendMessage(
+      { type: 'sync_context_connector', connectorId },
+      (reply?: { ok: boolean; total?: number; imported?: number; updated?: number; error?: string }) => {
+        setSyncingConnector(null);
+        if (reply?.ok) {
+          setSyncNotice(
+            `Synced ${reply.total ?? 0} chats (${reply.imported ?? 0} new, ${reply.updated ?? 0} updated).`,
+          );
+          void loadAll();
+        } else {
+          setSyncNotice(reply?.error ?? 'Sync failed');
+        }
+      },
+    );
+  };
+
+  const handleImportExportFile = async (file: File | undefined) => {
+    if (!file) return;
+    setSyncNotice(`Importing ${file.name} locally...`);
+    try {
+      const rawText = await file.text();
+      chrome.runtime.sendMessage(
+        { type: 'import_context_export', rawText },
+        (reply?: { ok: boolean; source?: string; total?: number; imported?: number; updated?: number; error?: string }) => {
+          if (reply?.ok) {
+            setSyncNotice(
+              `Imported ${reply.total ?? 0} ${reply.source ?? ''} chats (${reply.imported ?? 0} new, ${reply.updated ?? 0} updated).`,
+            );
+            void loadAll();
+          } else {
+            setSyncNotice(reply?.error ?? 'Import failed');
+          }
+        },
+      );
+    } catch (err) {
+      setSyncNotice(err instanceof Error ? err.message : 'Could not read export file');
     }
   };
 
@@ -418,61 +482,182 @@ export function App() {
               Context Vault (Cross-Tool Memory)
             </h2>
             <p style={{ fontSize: 11, color: '#6E5A4F', margin: '0 0 8px' }}>
-              Compact project decisions and session takeaways shared locally across Claude, ChatGPT, Claude Code, and Cursor.
+              All chats and decisions are stored 100% locally on your machine and searchable by date across Claude, ChatGPT, Claude Code, and Cursor.
             </p>
-            <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
-              <input
-                type="search"
-                value={contextSearch}
-                onChange={(e) => setContextSearch(e.target.value)}
-                placeholder="Search context by project or keyword..."
+
+            <div
+              style={{
+                padding: 8,
+                borderRadius: 8,
+                background: '#FAF6F0',
+                border: '1px solid #E6DDD0',
+                marginBottom: 10,
+              }}
+            >
+              <div style={{ fontSize: 11, fontWeight: 600, color: '#1B2A4A', marginBottom: 6 }}>
+                Connected Sources (Local Sync)
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                <button
+                  type="button"
+                  disabled={syncingConnector !== null}
+                  onClick={() => handleSyncConnector('claude')}
+                  style={{
+                    flex: 1,
+                    padding: '5px 8px',
+                    borderRadius: 6,
+                    border: '1px solid #DDD1C2',
+                    background: '#F4EDE3',
+                    color: '#5C4738',
+                    fontWeight: 600,
+                    fontSize: 11,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {syncingConnector === 'claude'
+                    ? 'Syncing Claude...'
+                    : `Sync Claude${connectorStats.claude?.totalSynced ? ` (${connectorStats.claude.totalSynced})` : ''}`}
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingConnector !== null}
+                  onClick={() => handleSyncConnector('chatgpt')}
+                  style={{
+                    flex: 1,
+                    padding: '5px 8px',
+                    borderRadius: 6,
+                    border: '1px solid #DDD1C2',
+                    background: '#F4EDE3',
+                    color: '#5C4738',
+                    fontWeight: 600,
+                    fontSize: 11,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {syncingConnector === 'chatgpt'
+                    ? 'Syncing ChatGPT...'
+                    : `Sync ChatGPT${connectorStats.chatgpt?.totalSynced ? ` (${connectorStats.chatgpt.totalSynced})` : ''}`}
+                </button>
+              </div>
+              <label
                 style={{
-                  flex: 1,
-                  padding: '5px 7px',
-                  borderRadius: 6,
-                  border: '1px solid #DDD1C2',
-                  background: '#FAF6F0',
-                  color: '#1B2A4A',
-                }}
-              />
-              <button
-                type="button"
-                onClick={() => void loadVaultData(contextSearch)}
-                style={{
-                  padding: '5px 10px',
-                  borderRadius: 6,
-                  border: 'none',
-                  background: '#1E3A5F',
-                  color: '#FAF6F0',
+                  display: 'inline-block',
+                  fontSize: 11,
+                  color: '#1E3A5F',
                   fontWeight: 600,
                   cursor: 'pointer',
+                  textDecoration: 'underline',
                 }}
               >
-                Search
-              </button>
+                Import conversations.json export
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  style={{ display: 'none' }}
+                  onChange={(e) => void handleImportExportFile(e.target.files?.[0])}
+                />
+              </label>
+              {syncNotice && (
+                <div style={{ fontSize: 11, color: '#5C4738', marginTop: 4 }}>{syncNotice}</div>
+              )}
+            </div>
+
+            <div style={{ display: 'grid', gap: 6, marginBottom: 8 }}>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input
+                  type="search"
+                  value={contextSearch}
+                  onChange={(e) => setContextSearch(e.target.value)}
+                  placeholder="Search context by project or keyword..."
+                  style={{
+                    flex: 1,
+                    padding: '5px 7px',
+                    borderRadius: 6,
+                    border: '1px solid #DDD1C2',
+                    background: '#FAF6F0',
+                    color: '#1B2A4A',
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => void loadVaultData(contextSearch, contextSourceFilter, contextAfterDate)}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: 6,
+                    border: 'none',
+                    background: '#1E3A5F',
+                    color: '#FAF6F0',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Search
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 6, fontSize: 11 }}>
+                <select
+                  aria-label="Filter by source"
+                  value={contextSourceFilter}
+                  onChange={(e) => setContextSourceFilter(e.target.value)}
+                  style={{
+                    padding: '4px 6px',
+                    borderRadius: 6,
+                    border: '1px solid #DDD1C2',
+                    background: '#FAF6F0',
+                    color: '#1B2A4A',
+                  }}
+                >
+                  <option value="all">All sources</option>
+                  <option value="claude">Claude</option>
+                  <option value="chatgpt">ChatGPT</option>
+                  <option value="cursor">Cursor</option>
+                  <option value="claude_code">Claude Code</option>
+                  <option value="browser">Browser</option>
+                  <option value="manual">Manual</option>
+                </select>
+                <input
+                  type="date"
+                  aria-label="From date"
+                  value={contextAfterDate}
+                  onChange={(e) => setContextAfterDate(e.target.value)}
+                  style={{
+                    flex: 1,
+                    padding: '4px 6px',
+                    borderRadius: 6,
+                    border: '1px solid #DDD1C2',
+                    background: '#FAF6F0',
+                    color: '#1B2A4A',
+                  }}
+                />
+              </div>
             </div>
             {snapshots.length === 0 ? (
-              <p style={{ color: '#64748b', fontSize: 12, margin: '0 0 8px' }}>
-                No context snapshots yet. Agents can call save_context_snapshot or add one below.
+              <p style={{ color: '#6E5A4F', fontSize: 12, margin: '0 0 8px' }}>
+                No context snapshots yet. Sync Claude/ChatGPT above, import an export file, or save one below.
               </p>
             ) : (
               <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 8px' }}>
                 {snapshots.map((snap) => (
                   <li
                     key={snap.id}
-                    style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 6, padding: 8, marginBottom: 6 }}
+                    style={{ background: '#FAF6F0', border: '1px solid #E6DDD0', borderRadius: 8, padding: 8, marginBottom: 6 }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: '#64748b' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: '#6E5A4F' }}>
                       <span>
-                        {snap.source}
+                        <strong>{snap.source}</strong>
                         {snap.project ? ` · ${snap.project}` : ''}
+                        {' · '}
+                        {new Date(snap.occurredAt || snap.createdAt).toLocaleDateString()}
+                        {snap.messageCount ? ` · ${snap.messageCount} msgs` : ''}
                       </span>
                       <button type="button" onClick={() => void handleDeleteContextSnapshot(snap.id)}>
                         Delete
                       </button>
                     </div>
-                    <div style={{ fontWeight: 600, fontSize: 12, marginTop: 2 }}>{snap.title}</div>
-                    <div style={{ fontSize: 12, color: '#334155', marginTop: 2 }}>{snap.summary}</div>
+                    <div style={{ fontWeight: 600, fontSize: 12, marginTop: 2, color: '#1B2A4A' }}>
+                      {snap.title}
+                    </div>
+                    <div style={{ fontSize: 12, color: '#5C4A3E', marginTop: 2 }}>{snap.summary}</div>
                   </li>
                 ))}
               </ul>

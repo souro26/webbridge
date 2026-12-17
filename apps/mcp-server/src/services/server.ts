@@ -532,6 +532,14 @@ export async function startWebBridgeServer(
         const snapshot = await memoryRepository.saveContextSnapshot(parsed.data);
         return { snapshot };
       }
+      case 'context_import': {
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        const valid = items
+          .map((raw) => SaveContextSnapshotInputSchema.safeParse(raw))
+          .filter((r): r is { success: true; data: ReturnType<typeof SaveContextSnapshotInputSchema.parse> } => r.success)
+          .map((r) => r.data);
+        return memoryRepository.importContextSnapshots(valid);
+      }
       case 'context_delete': {
         const id = typeof payload.id === 'string' ? payload.id : '';
         if (!id) {

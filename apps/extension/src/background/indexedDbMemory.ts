@@ -469,35 +469,141 @@ export class IndexedDbMemoryRepository {
   async saveContextSnapshot(params: {
     ownerId?: string;
     source: ContextSource;
+    externalId?: string;
+    url?: string;
     project?: string;
     title: string;
     summary: string;
     tags?: string[];
+    messageCount?: number;
+    occurredAt?: string;
   }): Promise<ContextSnapshot> {
     const owner = params.ownerId?.trim() || this.defaultOwnerId;
     const title = requireNonEmpty(params.title, 'Context title');
     const summary = requireNonEmpty(params.summary, 'Context summary');
+    const externalId = params.externalId?.trim() || undefined;
+    const url = params.url?.trim() || undefined;
     const project = params.project?.trim() || undefined;
     const tags = Array.from(
       new Set((params.tags ?? []).map((t) => t.trim()).filter((t) => t.length > 0)),
     );
     const now = new Date().toISOString();
-    const entry: ContextSnapshot = {
-      id: crypto.randomUUID(),
-      ownerId: owner,
-      source: params.source,
-      ...(project ? { project } : {}),
-      title,
-      summary,
-      tags,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const occurredAt = params.occurredAt?.trim() || now;
 
     const db = await openMemoryDb();
     try {
+      if (externalId) {
+        const all = await idbGetAllByOwner<ContextSnapshot>(db, STORE_CONTEXT, owner);
+        const existing = all.find((item) => item.source === params.source && item.externalId === externalId);
+        if (existing) {
+          const updated: ContextSnapshot = {
+            ...existing,
+            ...(url ? { url } : {}),
+            ...(project ? { project } : {}),
+            title,
+            summary,
+            tags,
+            ...(params.messageCount !== undefined ? { messageCount: params.messageCount } : {}),
+            occurredAt,
+            updatedAt: now,
+          };
+          await idbPut(db, STORE_CONTEXT, updated);
+          return updated;
+        }
+      }
+
+      const entry: ContextSnapshot = {
+        id: crypto.randomUUID(),
+        ownerId: owner,
+        source: params.source,
+        ...(externalId ? { externalId } : {}),
+        ...(url ? { url } : {}),
+        ...(project ? { project } : {}),
+        title,
+        summary,
+        tags,
+        ...(params.messageCount !== undefined ? { messageCount: params.messageCount } : {}),
+        occurredAt,
+        createdAt: now,
+        updatedAt: now,
+      };
       await idbPut(db, STORE_CONTEXT, entry);
       return entry;
+    } finally {
+      db.close();
+    }
+  }
+
+  async importContextSnapshots(
+    items: Array<{
+      source: ContextSource;
+      externalId?: string;
+      url?: string;
+      project?: string;
+      title: string;
+      summary: string;
+      tags?: string[];
+      messageCount?: number;
+      occurredAt?: string;
+    }>,
+    ownerId = this.defaultOwnerId,
+  ): Promise<{ imported: number; updated: number }> {
+    const owner = ownerId.trim() || this.defaultOwnerId;
+    const db = await openMemoryDb();
+    let imported = 0;
+    let updated = 0;
+    try {
+      const existingAll = await idbGetAllByOwner<ContextSnapshot>(db, STORE_CONTEXT, owner);
+      const byExt = new Map<string, ContextSnapshot>();
+      for (const item of existingAll) {
+        if (item.externalId) {
+          byExt.set(`${item.source}:${item.externalId}`, item);
+        }
+      }
+      const now = new Date().toISOString();
+      for (const raw of items) {
+        const title = raw.title.trim();
+        const summary = raw.summary.trim();
+        if (!title || !summary) continue;
+        const ext = raw.externalId?.trim() || undefined;
+        const key = ext ? `${raw.source}:${ext}` : '';
+        const prev = key ? byExt.get(key) : undefined;
+        const occurredAt = raw.occurredAt?.trim() || now;
+        const tags = Array.from(
+          new Set((raw.tags ?? []).map((t) => t.trim()).filter((t) => t.length > 0)),
+        );
+        const record: ContextSnapshot = {
+          id: prev?.id ?? crypto.randomUUID(),
+          ownerId: owner,
+          source: raw.source,
+          ...(ext ? { externalId: ext } : {}),
+          ...(raw.url?.trim() ? { url: raw.url.trim() } : prev?.url ? { url: prev.url } : {}),
+          ...(raw.project?.trim()
+            ? { project: raw.project.trim() }
+            : prev?.project
+              ? { project: prev.project }
+              : {}),
+          title,
+          summary,
+          tags,
+          ...(raw.messageCount !== undefined
+            ? { messageCount: raw.messageCount }
+            : prev?.messageCount !== undefined
+              ? { messageCount: prev.messageCount }
+              : {}),
+          occurredAt,
+          createdAt: prev?.createdAt ?? now,
+          updatedAt: now,
+        };
+        await idbPut(db, STORE_CONTEXT, record);
+        if (prev) {
+          updated += 1;
+        } else {
+          imported += 1;
+          if (key) byExt.set(key, record);
+        }
+      }
+      return { imported, updated };
     } finally {
       db.close();
     }
@@ -508,19 +614,31 @@ export class IndexedDbMemoryRepository {
     query?: string;
     project?: string;
     source?: ContextSource;
+    after?: string;
+    before?: string;
     limit?: number;
   }): Promise<ContextSnapshot[]> {
     const owner = params?.ownerId?.trim() || this.defaultOwnerId;
     const queryLower = params?.query?.trim().toLowerCase() ?? '';
     const projectLower = params?.project?.trim().toLowerCase() ?? '';
+    const afterMs = params?.after ? Date.parse(params.after) : Number.NaN;
+    const beforeMs = params?.before ? Date.parse(params.before) : Number.NaN;
 
     const db = await openMemoryDb();
     try {
       const all = await idbGetAllByOwner<ContextSnapshot>(db, STORE_CONTEXT, owner);
       return all
+        .map((item) => ({ ...item, occurredAt: item.occurredAt || item.createdAt }))
         .filter((item) => {
           if (params?.source && item.source !== params.source) return false;
           if (projectLower && (item.project ?? '').toLowerCase() !== projectLower) return false;
+          const occurredMs = Date.parse(item.occurredAt);
+          if (!Number.isNaN(afterMs) && !Number.isNaN(occurredMs) && occurredMs < afterMs) {
+            return false;
+          }
+          if (!Number.isNaN(beforeMs) && !Number.isNaN(occurredMs) && occurredMs > beforeMs) {
+            return false;
+          }
           if (queryLower) {
             const haystack = [item.title, item.summary, item.project ?? '', ...item.tags]
               .join(' ')
@@ -529,7 +647,7 @@ export class IndexedDbMemoryRepository {
           }
           return true;
         })
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
         .slice(0, params?.limit ?? 15);
     } finally {
       db.close();

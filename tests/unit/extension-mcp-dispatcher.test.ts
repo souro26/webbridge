@@ -2,6 +2,7 @@ import { createPublicKey, randomUUID, verify } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { buildChallengeSigningTranscript, type TunnelMcpFrameMessage, WebBridgeError } from '@webbridge/shared';
 import { bytesToBase64Url } from '../../apps/extension/src/background/deviceIdentity.js';
+import { autoParseConversationExport } from '../../apps/extension/src/background/connectors/registry.js';
 import type { IndexedDbMemoryRepository } from '../../apps/extension/src/background/indexedDbMemory.js';
 import { ExtensionMcpDispatcher } from '../../apps/extension/src/background/mcpDispatcher.js';
 
@@ -138,5 +139,67 @@ describe('Extension-Direct Gateway compatibility', () => {
     expect(errCall.result?.isError).toBe(true);
     const errText = ((errCall.result?.content as Array<{ text: string }>)[0]!).text;
     expect(JSON.parse(errText)).toMatchObject({ code: 'TAB_NOT_FOUND' });
+  });
+
+  it('auto-parses ChatGPT and Claude conversation exports with original dates and compact summaries', () => {
+    const chatgptExport = [
+      {
+        id: 'cgpt-123',
+        title: 'OAuth PKCE Debug',
+        create_time: 1750000000,
+        mapping: {
+          n1: {
+            message: {
+              author: { role: 'user' },
+              create_time: 1750000001,
+              content: { parts: ['Why is my OAuth PKCE verifier failing on Render?'] },
+            },
+          },
+          n2: {
+            message: {
+              author: { role: 'assistant' },
+              create_time: 1750000010,
+              content: { parts: ['Check WEBBRIDGE_GATEWAY_PUBLIC_URL and base64url encoding.'] },
+            },
+          },
+        },
+      },
+    ];
+
+    const parsedGpt = autoParseConversationExport(chatgptExport);
+    expect(parsedGpt.source).toBe('chatgpt');
+    expect(parsedGpt.items).toHaveLength(1);
+    expect(parsedGpt.items[0]).toMatchObject({
+      source: 'chatgpt',
+      externalId: 'cgpt-123',
+      title: 'OAuth PKCE Debug',
+      messageCount: 2,
+      occurredAt: new Date(1750000000 * 1000).toISOString(),
+    });
+    expect(parsedGpt.items[0]!.summary).toContain('OAuth PKCE verifier');
+
+    const claudeExport = [
+      {
+        uuid: 'cld-456',
+        name: 'SQLite Migration Plan',
+        created_at: '2026-06-15T10:30:00.000Z',
+        chat_messages: [
+          { sender: 'human', text: 'How should we store context snapshots locally in SQLite?' },
+          { sender: 'assistant', text: 'Use Drizzle migrations with an externalId dedupe index.' },
+        ],
+      },
+    ];
+
+    const parsedClaude = autoParseConversationExport(claudeExport);
+    expect(parsedClaude.source).toBe('claude');
+    expect(parsedClaude.items).toHaveLength(1);
+    expect(parsedClaude.items[0]).toMatchObject({
+      source: 'claude',
+      externalId: 'cld-456',
+      title: 'SQLite Migration Plan',
+      messageCount: 2,
+      occurredAt: '2026-06-15T10:30:00.000Z',
+    });
+    expect(parsedClaude.items[0]!.tags).toContain('sqlite');
   });
 });

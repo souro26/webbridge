@@ -73,10 +73,14 @@ export interface ContextSnapshot {
   id: string;
   ownerId: string;
   source: ContextSource;
+  externalId?: string;
+  url?: string;
   project?: string;
   title: string;
   summary: string;
   tags: string[];
+  messageCount?: number;
+  occurredAt: string;
   createdAt: string;
   updatedAt: string;
 }

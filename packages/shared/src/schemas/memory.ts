@@ -168,26 +168,36 @@ export const ContextSnapshotSchema = z.object({
   id: z.string(),
   ownerId: z.string(),
   source: ContextSourceSchema,
+  externalId: z.string().optional(),
+  url: z.string().optional(),
   project: z.string().optional(),
   title: z.string(),
   summary: z.string(),
   tags: z.array(z.string()),
+  messageCount: z.number().int().nonnegative().optional(),
+  occurredAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 
 export const SaveContextSnapshotInputSchema = z.object({
   source: ContextSourceSchema.default('manual'),
+  externalId: z.string().max(256).optional().describe('Source conversation ID for deduplicated incremental sync'),
+  url: z.string().max(1000).optional().describe('Optional source conversation URL'),
   project: z.string().max(200).optional().describe('Optional project/repo name (e.g. webbridge, tether)'),
   title: z.string().min(1).max(200).describe('Short title of the decision, session, or note'),
-  summary: z.string().min(1).max(8000).describe('Compact structured summary of key decisions, code context, or takeaways'),
+  summary: z.string().min(1).max(16000).describe('Compact structured summary of key decisions, code context, or takeaways'),
   tags: z.array(z.string().min(1).max(64)).max(20).optional().default([]),
+  messageCount: z.number().int().nonnegative().optional(),
+  occurredAt: z.string().optional().describe('Original ISO timestamp of the chat or event (defaults to now)'),
 });
 
 export const SearchContextInputSchema = z.object({
   query: z.string().max(200).optional().describe('Keyword search across title, summary, project, and tags'),
   project: z.string().max(200).optional(),
   source: ContextSourceSchema.optional(),
+  after: z.string().optional().describe('Filter snapshots with occurredAt >= this ISO date/timestamp'),
+  before: z.string().optional().describe('Filter snapshots with occurredAt <= this ISO date/timestamp'),
   limit: z.number().int().positive().max(50).optional().default(15),
 });
 
