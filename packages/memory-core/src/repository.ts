@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, inArray, like, ne } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, like, lte, ne } from 'drizzle-orm';
 import type {
   ApprovalStatus,
   ContextSnapshot,
@@ -1076,34 +1076,100 @@ export class SqliteMemoryRepository implements MemoryRepository {
     ownerId?: string,
   ): Promise<{ imported: number; updated: number }> {
     const owner = this.resolveOwnerId(ownerId);
-    let imported = 0;
-    let updated = 0;
-    for (const item of items) {
-      const extId = item.externalId?.trim();
-      const existing = extId
-        ? runDb('importContextSnapshots', () =>
-            this.db
-              .select({ id: contextSnapshots.id })
-              .from(contextSnapshots)
-              .where(
-                and(
-                  eq(contextSnapshots.ownerId, owner),
-                  eq(contextSnapshots.source, item.source),
-                  eq(contextSnapshots.externalId, extId),
-                ),
-              )
-              .limit(1)
-              .all()[0],
-          )
-        : undefined;
-      await this.saveContextSnapshot({ ...item, ownerId: owner });
-      if (existing) {
-        updated += 1;
-      } else {
-        imported += 1;
-      }
+    if (items.length === 0) {
+      return { imported: 0, updated: 0 };
     }
-    return { imported, updated };
+
+    return runDb('importContextSnapshots', () =>
+      this.db.transaction((tx) => {
+        const existingRows = tx
+          .select({
+            id: contextSnapshots.id,
+            source: contextSnapshots.source,
+            externalId: contextSnapshots.externalId,
+            url: contextSnapshots.url,
+            project: contextSnapshots.project,
+            messageCount: contextSnapshots.messageCount,
+          })
+          .from(contextSnapshots)
+          .where(eq(contextSnapshots.ownerId, owner))
+          .all();
+
+        const byKey = new Map<string, (typeof existingRows)[number]>();
+        for (const row of existingRows) {
+          if (row.externalId) {
+            byKey.set(`${row.source}:${row.externalId}`, row);
+          }
+        }
+
+        let imported = 0;
+        let updated = 0;
+        const now = new Date().toISOString();
+
+        for (const raw of items) {
+          const title = requireNonEmptyContent(raw.title, 'Context title');
+          const summary = requireNonEmptyContent(raw.summary, 'Context summary');
+          const extId = raw.externalId?.trim() || undefined;
+          const url = raw.url?.trim() || undefined;
+          const project = raw.project?.trim() || undefined;
+          const tagsJson = JSON.stringify(
+            Array.from(new Set((raw.tags ?? []).map((t) => t.trim()).filter((t) => t.length > 0))),
+          );
+          const occurredAt = raw.occurredAt?.trim() || now;
+          const key = extId ? `${raw.source}:${extId}` : '';
+          const existing = key ? byKey.get(key) : undefined;
+
+          if (existing) {
+            tx.update(contextSnapshots)
+              .set({
+                url: url ?? existing.url ?? null,
+                project: project ?? existing.project ?? null,
+                title,
+                summary,
+                tagsJson,
+                messageCount: raw.messageCount ?? existing.messageCount ?? null,
+                occurredAt,
+                updatedAt: now,
+              })
+              .where(and(eq(contextSnapshots.id, existing.id), eq(contextSnapshots.ownerId, owner)))
+              .run();
+            updated += 1;
+          } else {
+            const newId = randomUUID();
+            tx.insert(contextSnapshots)
+              .values({
+                id: newId,
+                ownerId: owner,
+                source: raw.source,
+                externalId: extId ?? null,
+                url: url ?? null,
+                project: project ?? null,
+                title,
+                summary,
+                tagsJson,
+                messageCount: raw.messageCount ?? null,
+                occurredAt,
+                createdAt: now,
+                updatedAt: now,
+              })
+              .run();
+            imported += 1;
+            if (key) {
+              byKey.set(key, {
+                id: newId,
+                source: raw.source,
+                externalId: extId!,
+                url: url ?? null,
+                project: project ?? null,
+                messageCount: raw.messageCount ?? null,
+              });
+            }
+          }
+        }
+
+        return { imported, updated };
+      }),
+    );
   }
 
   async searchContextSnapshots(params?: {
@@ -1126,12 +1192,17 @@ export class SqliteMemoryRepository implements MemoryRepository {
       if (params?.source) {
         conditions.push(eq(contextSnapshots.source, params.source));
       }
+      if (!Number.isNaN(afterMs) && params?.after) {
+        conditions.push(gte(contextSnapshots.occurredAt, new Date(afterMs).toISOString()));
+      }
+      if (!Number.isNaN(beforeMs) && params?.before) {
+        conditions.push(lte(contextSnapshots.occurredAt, new Date(beforeMs).toISOString()));
+      }
       const rows = this.db
         .select()
         .from(contextSnapshots)
         .where(and(...conditions))
         .orderBy(desc(contextSnapshots.occurredAt), desc(contextSnapshots.updatedAt))
-        .limit(500)
         .all();
 
       const parsed = rows.map((row): ContextSnapshot => {

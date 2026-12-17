@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@webbridge/shared": "workspace:*",
-    "better-sqlite3": "^11.9.1",
+    "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.41.0"
   },
   "devDependencies": {
