@@ -1002,6 +1002,25 @@ async function isAutoSyncEnabled(): Promise<boolean> {
   return stored.autoSyncEnabled !== false;
 }
 
+async function persistSyncedContextItems(
+  items: Parameters<typeof extensionMemoryRepo.importContextSnapshots>[0],
+): Promise<{ imported: number; updated: number }> {
+  // Always persist in Chrome IndexedDB so Extension-Direct mode & Context Vault never block on Companion IPC
+  const idbCounts = await extensionMemoryRepo.importContextSnapshots(items);
+  if (connectionManager.getStatus().authenticated && items.length > 0) {
+    try {
+      for (let i = 0; i < items.length; i += 100) {
+        await connectionManager.forwardClientRequest('context_import', {
+          items: items.slice(i, i + 100),
+        });
+      }
+    } catch {
+      // Do not fail local Context Vault sync if the optional Companion Daemon is busy or outdated
+    }
+  }
+  return idbCounts;
+}
+
 async function runConnectorSync(
   connectorId: ContextConnectorId,
   offset = 0,
@@ -1018,10 +1037,7 @@ async function runConnectorSync(
   const sinceIso = offset === 0 ? prevBefore[connectorId]?.lastSyncedAt : undefined;
   const adapter = getConnectorAdapter(connectorId);
   const items = await adapter.syncFromActiveBrowserSession(undefined, sinceIso, offset);
-  const counts = connectionManager.getStatus().authenticated
-    ? ((await connectionManager.forwardClientRequest('context_import', { items }))
-        .payload as { imported: number; updated: number })
-    : await extensionMemoryRepo.importContextSnapshots(items);
+  const counts = await persistSyncedContextItems(items);
   const stored = await chrome.storage.local.get(['connectorSyncStatus']);
   const prev = (stored.connectorSyncStatus as Record<string, { totalSynced?: number; nextOffset?: number }>) ?? {};
   const prevTotal = prev[connectorId]?.totalSynced ?? 0;
@@ -1418,10 +1434,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
           sendReply({ ok: false, error: 'No ChatGPT or Claude conversations found in JSON file.' });
           return;
         }
-        const counts = connectionManager.getStatus().authenticated
-          ? ((await connectionManager.forwardClientRequest('context_import', { items }))
-              .payload as { imported: number; updated: number })
-          : await extensionMemoryRepo.importContextSnapshots(items);
+        const counts = await persistSyncedContextItems(items);
         const stored = await chrome.storage.local.get(['connectorSyncStatus']);
         const prev = (stored.connectorSyncStatus as Record<string, unknown>) ?? {};
         const nextStatus = {

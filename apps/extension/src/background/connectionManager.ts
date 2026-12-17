@@ -78,7 +78,7 @@ export class BridgeConnectionManager {
   constructor(private readonly deps: BridgeConnectionManagerDeps) {
     this.heartbeatIntervalMs = deps.heartbeatIntervalMs ?? 20_000;
     this.heartbeatTimeoutMs = deps.heartbeatTimeoutMs ?? 10_000;
-    this.clientRequestTimeoutMs = deps.clientRequestTimeoutMs ?? 10_000;
+    this.clientRequestTimeoutMs = deps.clientRequestTimeoutMs ?? 30_000;
     this.calcBackoff = deps.calculateBackoff ?? ((attempt) => calculateBackoffMs(attempt));
   }
 
