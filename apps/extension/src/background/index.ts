@@ -1008,19 +1008,23 @@ async function runConnectorSync(connectorId: ContextConnectorId): Promise<{
   updated: number;
   status: Record<string, unknown>;
 }> {
+  const storedBefore = await chrome.storage.local.get(['connectorSyncStatus']);
+  const prevBefore = (storedBefore.connectorSyncStatus as Record<string, { lastSyncedAt?: string; totalSynced?: number }>) ?? {};
+  const sinceIso = prevBefore[connectorId]?.lastSyncedAt;
   const adapter = getConnectorAdapter(connectorId);
-  const items = await adapter.syncFromActiveBrowserSession();
+  const items = await adapter.syncFromActiveBrowserSession(undefined, sinceIso);
   const counts = connectionManager.getStatus().authenticated
     ? ((await connectionManager.forwardClientRequest('context_import', { items }))
         .payload as { imported: number; updated: number })
     : await extensionMemoryRepo.importContextSnapshots(items);
   const stored = await chrome.storage.local.get(['connectorSyncStatus']);
-  const prev = (stored.connectorSyncStatus as Record<string, unknown>) ?? {};
+  const prev = (stored.connectorSyncStatus as Record<string, { totalSynced?: number }>) ?? {};
+  const prevTotal = prev[connectorId]?.totalSynced ?? 0;
   const nextStatus = {
     ...prev,
     [connectorId]: {
       lastSyncedAt: new Date().toISOString(),
-      totalSynced: items.length,
+      totalSynced: sinceIso ? prevTotal + (counts?.imported ?? 0) : items.length,
       imported: counts?.imported ?? items.length,
       updated: counts?.updated ?? 0,
     },

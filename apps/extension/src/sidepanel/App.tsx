@@ -282,10 +282,26 @@ export function App() {
   const handleSyncConnector = (connectorId: 'claude' | 'chatgpt') => {
     setSyncingConnector(connectorId);
     setSyncNotice(`Syncing ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats locally...`);
+    let settled = false;
+    const safetyTimer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      setSyncingConnector(null);
+      setSyncNotice('Sync timed out. Make sure a signed-in tab is open and try again.');
+    }, 45_000);
+
     chrome.runtime.sendMessage(
       { type: 'sync_context_connector', connectorId },
       (reply?: { ok: boolean; total?: number; imported?: number; updated?: number; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(safetyTimer);
         setSyncingConnector(null);
+        const lastErr = chrome.runtime.lastError?.message;
+        if (lastErr) {
+          setSyncNotice(lastErr);
+          return;
+        }
         if (reply?.ok) {
           setSyncNotice(
             `Synced ${reply.total ?? 0} chats (${reply.imported ?? 0} new, ${reply.updated ?? 0} updated).`,

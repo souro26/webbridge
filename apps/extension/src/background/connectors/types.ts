@@ -27,6 +27,7 @@ export interface ContextConnectorAdapter {
   readonly hostPatterns: string[];
   syncFromActiveBrowserSession(
     onProgress?: (progress: SyncProgress) => void,
+    sinceIso?: string,
   ): Promise<NormalizedConversationInput[]>;
   parseExportJson(rawJson: unknown): NormalizedConversationInput[];
 }

@@ -86,6 +86,7 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
 
   async syncFromActiveBrowserSession(
     onProgress?: (progress: SyncProgress) => void,
+    sinceIso?: string,
   ): Promise<NormalizedConversationInput[]> {
     const tabs = await chrome.tabs.query({ url: this.hostPatterns });
     const targetTab = tabs.find((t) => typeof t.id === 'number');
@@ -95,10 +96,16 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
 
     onProgress?.({ connectorId: 'chatgpt', stage: 'discovering', processed: 0 });
 
+    const sinceMs = sinceIso && !Number.isNaN(Date.parse(sinceIso)) ? Date.parse(sinceIso) - 60_000 : 0;
+
     const execResults = await chrome.scripting.executeScript({
       target: { tabId: targetTab.id },
-      func: async () => {
-        const sessionRes = await fetch('/api/auth/session', { credentials: 'include' });
+      args: [sinceMs],
+      func: async (cutoffMs: number) => {
+        const sessionRes = await fetch('/api/auth/session', {
+          credentials: 'include',
+          signal: AbortSignal.timeout(8000),
+        });
         if (!sessionRes.ok) {
           throw new Error(`ChatGPT session unavailable (HTTP ${sessionRes.status})`);
         }
@@ -117,40 +124,67 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
         }> = [];
         let offset = 0;
         const limit = 50;
-        // Paginate through all conversations (bounded safety cap at 1000 for browser responsiveness)
-        while (offset < 1000) {
+        const toMs = (v: string | number | null | undefined): number => {
+          if (typeof v === 'number' && Number.isFinite(v)) return v * 1000;
+          if (typeof v === 'string') {
+            const parsed = Date.parse(v);
+            return Number.isNaN(parsed) ? 0 : parsed;
+          }
+          return 0;
+        };
+
+        while (offset < 500) {
           const listRes = await fetch(
             `/backend-api/conversations?offset=${offset}&limit=${limit}&order=updated`,
-            { headers, credentials: 'include' },
+            { headers, credentials: 'include', signal: AbortSignal.timeout(8000) },
           );
           if (!listRes.ok) break;
           const listJson = (await listRes.json()) as {
             items?: Array<{ id: string; title?: string; create_time?: string | number | null; update_time?: string | number | null }>;
-            total?: number;
           };
           const batch = listJson.items ?? [];
           if (batch.length === 0) break;
-          allItems.push(...batch);
+          for (const item of batch) {
+            const updatedMs = toMs(item.update_time ?? item.create_time);
+            if (cutoffMs > 0 && updatedMs > 0 && updatedMs < cutoffMs) {
+              offset = 500;
+              break;
+            }
+            allItems.push(item);
+          }
           offset += batch.length;
           if (batch.length < limit) break;
         }
 
+        // Fetch full message details in parallel batches (cap at 40 most recent for fast sync)
+        const detailTargets = allItems.slice(0, 40);
+        const remainder = allItems.slice(40);
         const detailed: Array<Record<string, unknown>> = [];
-        for (const item of allItems) {
-          try {
-            const detailRes = await fetch(`/backend-api/conversation/${item.id}`, {
-              headers,
-              credentials: 'include',
-            });
-            if (detailRes.ok) {
-              const conv = (await detailRes.json()) as Record<string, unknown>;
-              detailed.push({ ...conv, id: item.id });
-            } else {
-              detailed.push(item);
-            }
-          } catch {
-            detailed.push(item);
-          }
+        const batchSize = 6;
+        for (let i = 0; i < detailTargets.length; i += batchSize) {
+          const chunk = detailTargets.slice(i, i + batchSize);
+          const settled = await Promise.all(
+            chunk.map(async (item) => {
+              try {
+                const detailRes = await fetch(`/backend-api/conversation/${item.id}`, {
+                  headers,
+                  credentials: 'include',
+                  signal: AbortSignal.timeout(6000),
+                });
+                if (detailRes.ok) {
+                  const conv = (await detailRes.json()) as Record<string, unknown>;
+                  return { ...conv, id: item.id };
+                }
+              } catch {
+                // Fall back to list metadata on timeout/network hiccup
+              }
+              return item as Record<string, unknown>;
+            }),
+          );
+          detailed.push(...settled);
+        }
+        for (const item of remainder) {
+          detailed.push(item as Record<string, unknown>);
         }
         return detailed;
       },

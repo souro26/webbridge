@@ -83,6 +83,7 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
 
   async syncFromActiveBrowserSession(
     onProgress?: (progress: SyncProgress) => void,
+    sinceIso?: string,
   ): Promise<NormalizedConversationInput[]> {
     const tabs = await chrome.tabs.query({ url: this.hostPatterns });
     const targetTab = tabs.find((t) => typeof t.id === 'number');
@@ -92,10 +93,16 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
 
     onProgress?.({ connectorId: 'claude', stage: 'discovering', processed: 0 });
 
+    const sinceMs = sinceIso && !Number.isNaN(Date.parse(sinceIso)) ? Date.parse(sinceIso) - 60_000 : 0;
+
     const execResults = await chrome.scripting.executeScript({
       target: { tabId: targetTab.id },
-      func: async () => {
-        const orgsRes = await fetch('/api/organizations', { credentials: 'include' });
+      args: [sinceMs],
+      func: async (cutoffMs: number) => {
+        const orgsRes = await fetch('/api/organizations', {
+          credentials: 'include',
+          signal: AbortSignal.timeout(8000),
+        });
         if (!orgsRes.ok) {
           throw new Error(`Claude session unavailable (HTTP ${orgsRes.status})`);
         }
@@ -107,32 +114,57 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
 
         const listRes = await fetch(`/api/organizations/${orgId}/chat_conversations`, {
           credentials: 'include',
+          signal: AbortSignal.timeout(8000),
         });
         if (!listRes.ok) {
           throw new Error(`Failed to list Claude conversations (HTTP ${listRes.status})`);
         }
-        const list = (await listRes.json()) as Array<{
+        const rawList = (await listRes.json()) as Array<{
           uuid: string;
           name?: string;
           created_at?: string;
           updated_at?: string;
         }>;
 
+        const sorted = [...rawList].sort((a, b) => {
+          const am = Date.parse(a.updated_at ?? a.created_at ?? '') || 0;
+          const bm = Date.parse(b.updated_at ?? b.created_at ?? '') || 0;
+          return bm - am;
+        });
+
+        const changed = cutoffMs > 0
+          ? sorted.filter((item) => {
+              const m = Date.parse(item.updated_at ?? item.created_at ?? '');
+              return Number.isNaN(m) || m >= cutoffMs;
+            })
+          : sorted;
+
+        const detailTargets = changed.slice(0, 40);
+        const remainder = changed.slice(40);
         const detailed: Array<Record<string, unknown>> = [];
-        for (const item of list.slice(0, 500)) {
-          try {
-            const detailRes = await fetch(
-              `/api/organizations/${orgId}/chat_conversations/${item.uuid}`,
-              { credentials: 'include' },
-            );
-            if (detailRes.ok) {
-              detailed.push((await detailRes.json()) as Record<string, unknown>);
-            } else {
-              detailed.push(item);
-            }
-          } catch {
-            detailed.push(item);
-          }
+        const batchSize = 6;
+        for (let i = 0; i < detailTargets.length; i += batchSize) {
+          const chunk = detailTargets.slice(i, i + batchSize);
+          const settled = await Promise.all(
+            chunk.map(async (item) => {
+              try {
+                const detailRes = await fetch(
+                  `/api/organizations/${orgId}/chat_conversations/${item.uuid}`,
+                  { credentials: 'include', signal: AbortSignal.timeout(6000) },
+                );
+                if (detailRes.ok) {
+                  return (await detailRes.json()) as Record<string, unknown>;
+                }
+              } catch {
+                // Fall back to list metadata on timeout
+              }
+              return item as Record<string, unknown>;
+            }),
+          );
+          detailed.push(...settled);
+        }
+        for (const item of remainder) {
+          detailed.push(item as Record<string, unknown>);
         }
         return detailed;
       },
