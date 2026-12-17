@@ -993,14 +993,70 @@ const connectionManager = new BridgeConnectionManager({
   },
 });
 
+const AUTO_SYNC_ALARM_NAME = 'webbridge_context_autosync';
+const AUTO_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
+const lastAutoSyncAttemptMs: Partial<Record<ContextConnectorId, number>> = {};
+
+async function isAutoSyncEnabled(): Promise<boolean> {
+  const stored = await chrome.storage.local.get(['autoSyncEnabled']);
+  return stored.autoSyncEnabled !== false;
+}
+
+async function runConnectorSync(connectorId: ContextConnectorId): Promise<{
+  total: number;
+  imported: number;
+  updated: number;
+  status: Record<string, unknown>;
+}> {
+  const adapter = getConnectorAdapter(connectorId);
+  const items = await adapter.syncFromActiveBrowserSession();
+  const counts = connectionManager.getStatus().authenticated
+    ? ((await connectionManager.forwardClientRequest('context_import', { items }))
+        .payload as { imported: number; updated: number })
+    : await extensionMemoryRepo.importContextSnapshots(items);
+  const stored = await chrome.storage.local.get(['connectorSyncStatus']);
+  const prev = (stored.connectorSyncStatus as Record<string, unknown>) ?? {};
+  const nextStatus = {
+    ...prev,
+    [connectorId]: {
+      lastSyncedAt: new Date().toISOString(),
+      totalSynced: items.length,
+      imported: counts?.imported ?? items.length,
+      updated: counts?.updated ?? 0,
+    },
+  };
+  await chrome.storage.local.set({ connectorSyncStatus: nextStatus });
+  return {
+    total: items.length,
+    imported: counts?.imported ?? items.length,
+    updated: counts?.updated ?? 0,
+    status: nextStatus,
+  };
+}
+
+async function maybeAutoSyncConnector(connectorId: ContextConnectorId): Promise<void> {
+  if (!(await isAutoSyncEnabled())) return;
+  const now = Date.now();
+  const last = lastAutoSyncAttemptMs[connectorId] ?? 0;
+  if (now - last < AUTO_SYNC_COOLDOWN_MS) return;
+  lastAutoSyncAttemptMs[connectorId] = now;
+  try {
+    await runConnectorSync(connectorId);
+  } catch {
+    // Background auto-sync silently skips when tab is not signed in or unavailable.
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   void connectionManager.connect();
   void remoteGatewayClient.init();
+  chrome.alarms?.create(AUTO_SYNC_ALARM_NAME, { periodInMinutes: 15 });
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void connectionManager.connect();
   void remoteGatewayClient.init();
+  chrome.alarms?.create(AUTO_SYNC_ALARM_NAME, { periodInMinutes: 15 });
 });
 
 chrome.runtime.onSuspend?.addListener(() => {
@@ -1011,8 +1067,20 @@ chrome.runtime.onSuspend?.addListener(() => {
 chrome.alarms?.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM_NAME) {
     connectionManager.onKeepaliveAlarm();
+  } else if (alarm.name === AUTO_SYNC_ALARM_NAME) {
+    void maybeAutoSyncConnector('claude');
+    void maybeAutoSyncConnector('chatgpt');
   } else {
     remoteGatewayClient.onKeepaliveAlarm(alarm.name);
+  }
+});
+
+chrome.tabs?.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete' || !tab.url) return;
+  if (tab.url.startsWith('https://claude.ai/')) {
+    void maybeAutoSyncConnector('claude');
+  } else if (tab.url.startsWith('https://chatgpt.com/') || tab.url.startsWith('https://chat.openai.com/')) {
+    void maybeAutoSyncConnector('chatgpt');
   }
 });
 
@@ -1284,8 +1352,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
   }
 
   if (message?.type === 'get_connector_sync_status') {
-    void chrome.storage.local.get(['connectorSyncStatus']).then((stored) => {
-      sendReply({ ok: true, status: stored.connectorSyncStatus ?? {} });
+    void chrome.storage.local.get(['connectorSyncStatus', 'autoSyncEnabled']).then((stored) => {
+      sendReply({
+        ok: true,
+        status: stored.connectorSyncStatus ?? {},
+        autoSyncEnabled: stored.autoSyncEnabled !== false,
+      });
+    });
+    return true;
+  }
+
+  if (message?.type === 'set_auto_sync') {
+    const enabled = Boolean(message.enabled);
+    void chrome.storage.local.set({ autoSyncEnabled: enabled }).then(() => {
+      sendReply({ ok: true, autoSyncEnabled: enabled });
     });
     return true;
   }
@@ -1298,27 +1378,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendReply) => {
       sendReply({ ok: false, error: 'Unsupported connector ID' });
       return true;
     }
-    const adapter = getConnectorAdapter(connectorId);
-    void adapter
-      .syncFromActiveBrowserSession()
-      .then(async (items) => {
-        const counts = connectionManager.getStatus().authenticated
-          ? ((await connectionManager.forwardClientRequest('context_import', { items }))
-              .payload as { imported: number; updated: number })
-          : await extensionMemoryRepo.importContextSnapshots(items);
-        const stored = await chrome.storage.local.get(['connectorSyncStatus']);
-        const prev = (stored.connectorSyncStatus as Record<string, unknown>) ?? {};
-        const nextStatus = {
-          ...prev,
-          [connectorId]: {
-            lastSyncedAt: new Date().toISOString(),
-            totalSynced: items.length,
-            imported: counts?.imported ?? items.length,
-            updated: counts?.updated ?? 0,
-          },
-        };
-        await chrome.storage.local.set({ connectorSyncStatus: nextStatus });
-        sendReply({ ok: true, connectorId, total: items.length, ...counts, status: nextStatus });
+    void runConnectorSync(connectorId)
+      .then((res) => {
+        sendReply({ ok: true, connectorId, ...res });
       })
       .catch((err) => {
         sendReply({

@@ -72,6 +72,7 @@ export function App() {
   const [connectorStats, setConnectorStats] = useState<
     Record<string, { lastSyncedAt?: string; totalSynced?: number }>
   >({});
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
 
   const loadVaultData = useCallback(
     async (
@@ -97,8 +98,13 @@ export function App() {
       setError(null);
       chrome.runtime.sendMessage(
         { type: 'get_connector_sync_status' },
-        (reply?: { ok: boolean; status?: Record<string, { lastSyncedAt?: string; totalSynced?: number }> }) => {
+        (reply?: {
+          ok: boolean;
+          status?: Record<string, { lastSyncedAt?: string; totalSynced?: number }>;
+          autoSyncEnabled?: boolean;
+        }) => {
           if (reply?.ok && reply.status) setConnectorStats(reply.status);
+          if (typeof reply?.autoSyncEnabled === 'boolean') setAutoSyncEnabled(reply.autoSyncEnabled);
         },
       );
     },
@@ -494,8 +500,22 @@ export function App() {
                 marginBottom: 10,
               }}
             >
-              <div style={{ fontSize: 11, fontWeight: 600, color: '#1B2A4A', marginBottom: 6 }}>
-                Connected Sources (Local Sync)
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <div style={{ fontSize: 11, fontWeight: 600, color: '#1B2A4A' }}>
+                  Connected Sources (Local Sync)
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: '#5C4A3E', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={autoSyncEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAutoSyncEnabled(next);
+                      chrome.runtime.sendMessage({ type: 'set_auto_sync', enabled: next });
+                    }}
+                  />
+                  Auto-sync
+                </label>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
                 <button

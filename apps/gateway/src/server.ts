@@ -783,6 +783,27 @@ export function createGatewayServer(deps: CreateGatewayServerDeps): GatewayServe
           return;
         }
         const device = await pairingService.approvePairing(fields.pairingCode ?? '', user.userId);
+        const contentType = req.headers['content-type'] ?? '';
+        const acceptHeader = req.headers.accept ?? '';
+        const prefersHtml =
+          contentType.includes('application/x-www-form-urlencoded') ||
+          (acceptHeader.includes('text/html') && !acceptHeader.includes('application/json'));
+        if (prefersHtml) {
+          writeHtml(
+            res,
+            200,
+            `<!doctype html><html><body style="font-family:Inter,system-ui,sans-serif;background:#FAF6F0;color:#1B2A4A;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;">
+              <div style="background:#FFFDF9;border:1px solid #E6DDD0;border-radius:12px;padding:24px 28px;max-width:420px;text-align:center;box-shadow:0 4px 16px rgba(45,34,24,0.06);">
+                <h1 style="margin:0 0 8px;font-size:20px;">Tether Connected</h1>
+                <p style="margin:0 0 14px;font-size:14px;color:#5C4A3E;"><strong>${escapeHtml(device.deviceName ?? device.deviceId)}</strong> is now paired to your account.</p>
+                <p style="margin:0 0 16px;font-size:13px;color:#6E5A4F;">You can close this tab and return to the Tether extension.</p>
+                <button onclick="window.close()" style="padding:8px 16px;border-radius:8px;border:none;background:#1E3A5F;color:#FAF6F0;font-weight:600;cursor:pointer;">Close Tab</button>
+              </div>
+              <script>setTimeout(() => { try { window.close(); } catch {} }, 1500);</script>
+            </body></html>`,
+          );
+          return;
+        }
         writeJson(res, 200, { paired: true, device });
         return;
       }
