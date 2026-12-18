@@ -283,8 +283,8 @@ export function App() {
     setSyncingConnector(connectorId);
     setSyncNotice(
       offset > 0
-        ? `Loading next 30 ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats...`
-        : `Syncing latest 30 ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats locally...`,
+        ? `Loading next 20 ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats...`
+        : `Syncing latest 20 ${connectorId === 'claude' ? 'Claude' : 'ChatGPT'} chats locally...`,
     );
     let settled = false;
     const safetyTimer = window.setTimeout(() => {
@@ -594,7 +594,7 @@ export function App() {
                     <button
                       type="button"
                       disabled={syncingConnector !== null}
-                      onClick={() => handleSyncConnector('claude', connectorStats.claude?.nextOffset ?? 30)}
+                      onClick={() => handleSyncConnector('claude', connectorStats.claude?.nextOffset ?? 20)}
                       style={{
                         flex: 1,
                         padding: '4px 6px',
@@ -606,14 +606,14 @@ export function App() {
                         cursor: 'pointer',
                       }}
                     >
-                      Load 30 older Claude
+                      Load 20 older Claude
                     </button>
                   )}
                   {connectorStats.chatgpt?.hasMore && (
                     <button
                       type="button"
                       disabled={syncingConnector !== null}
-                      onClick={() => handleSyncConnector('chatgpt', connectorStats.chatgpt?.nextOffset ?? 30)}
+                      onClick={() => handleSyncConnector('chatgpt', connectorStats.chatgpt?.nextOffset ?? 20)}
                       style={{
                         flex: 1,
                         padding: '4px 6px',
@@ -625,7 +625,7 @@ export function App() {
                         cursor: 'pointer',
                       }}
                     >
-                      Load 30 older ChatGPT
+                      Load 20 older ChatGPT
                     </button>
                   )}
                 </div>

@@ -136,7 +136,7 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
           return bm - am;
         });
 
-        const paged = sorted.slice(initialOffset, initialOffset + 30);
+        const paged = sorted.slice(initialOffset, initialOffset + 20);
         const detailTargets = cutoffMs > 0
           ? paged.filter((item) => {
               const m = Date.parse(item.updated_at ?? item.created_at ?? '');
@@ -145,7 +145,7 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
           : paged;
 
         const detailed: Array<Record<string, unknown>> = [];
-        const batchSize = 6;
+        const batchSize = 10;
         for (let i = 0; i < detailTargets.length; i += batchSize) {
           const chunk = detailTargets.slice(i, i + batchSize);
           const settled = await Promise.all(
@@ -153,7 +153,7 @@ export class ClaudeConnectorAdapter implements ContextConnectorAdapter {
               try {
                 const detailRes = await fetch(
                   `/api/organizations/${orgId}/chat_conversations/${item.uuid}`,
-                  { credentials: 'include', signal: AbortSignal.timeout(6000) },
+                  { credentials: 'include', signal: AbortSignal.timeout(3500) },
                 );
                 if (detailRes.ok) {
                   return (await detailRes.json()) as Record<string, unknown>;

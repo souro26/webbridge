@@ -1005,18 +1005,21 @@ async function isAutoSyncEnabled(): Promise<boolean> {
 async function persistSyncedContextItems(
   items: Parameters<typeof extensionMemoryRepo.importContextSnapshots>[0],
 ): Promise<{ imported: number; updated: number }> {
-  // Always persist in Chrome IndexedDB so Extension-Direct mode & Context Vault never block on Companion IPC
+  // Always persist in Chrome IndexedDB and return immediately
   const idbCounts = await extensionMemoryRepo.importContextSnapshots(items);
   if (connectionManager.getStatus().authenticated && items.length > 0) {
-    try {
-      for (let i = 0; i < items.length; i += 100) {
-        await connectionManager.forwardClientRequest('context_import', {
-          items: items.slice(i, i + 100),
-        });
+    // Mirror to optional local Companion Daemon in the background without blocking UI sync
+    void (async () => {
+      try {
+        for (let i = 0; i < items.length; i += 100) {
+          await connectionManager.forwardClientRequest('context_import', {
+            items: items.slice(i, i + 100),
+          });
+        }
+      } catch {
+        // Ignore if optional Companion Daemon is busy or outdated
       }
-    } catch {
-      // Do not fail local Context Vault sync if the optional Companion Daemon is busy or outdated
-    }
+    })();
   }
   return idbCounts;
 }
@@ -1042,7 +1045,7 @@ async function runConnectorSync(
   const prev = (stored.connectorSyncStatus as Record<string, { totalSynced?: number; nextOffset?: number }>) ?? {};
   const prevTotal = prev[connectorId]?.totalSynced ?? 0;
   const prevNextOffset = prev[connectorId]?.nextOffset ?? 0;
-  const hasMore = items.length >= 30;
+  const hasMore = items.length >= 20;
   const nextOffset = offset > 0 ? offset + items.length : Math.max(prevNextOffset, items.length);
   const nextStatus = {
     ...prev,

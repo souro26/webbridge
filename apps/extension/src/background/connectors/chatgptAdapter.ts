@@ -129,10 +129,10 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
           return 0;
         };
 
-        // Load only 1 page of 30 conversations per click so sync finishes in ~1-2s
+        // Load only 1 page of 20 conversations per click so sync finishes in ~1-3s
         const listRes = await fetch(
-          `/backend-api/conversations?offset=${initialOffset}&limit=30&order=updated`,
-          { headers, credentials: 'include', signal: AbortSignal.timeout(8000) },
+          `/backend-api/conversations?offset=${initialOffset}&limit=20&order=updated`,
+          { headers, credentials: 'include', signal: AbortSignal.timeout(6000) },
         );
         if (!listRes.ok) {
           throw new Error(`Failed to list ChatGPT conversations (HTTP ${listRes.status})`);
@@ -149,7 +149,7 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
           : batch;
 
         const detailed: Array<Record<string, unknown>> = [];
-        const batchSize = 6;
+        const batchSize = 10;
         for (let i = 0; i < targets.length; i += batchSize) {
           const chunk = targets.slice(i, i + batchSize);
           const settled = await Promise.all(
@@ -158,7 +158,7 @@ export class ChatGptConnectorAdapter implements ContextConnectorAdapter {
                 const detailRes = await fetch(`/backend-api/conversation/${item.id}`, {
                   headers,
                   credentials: 'include',
-                  signal: AbortSignal.timeout(6000),
+                  signal: AbortSignal.timeout(3500),
                 });
                 if (detailRes.ok) {
                   const conv = (await detailRes.json()) as Record<string, unknown>;
